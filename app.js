@@ -1,7 +1,7 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.2.0';
+  const APP_VERSION = '1.2.1';
   const ME_ID = 'me';
   const STAKES = {
     // rakeFlop: taken once a flop is dealt. rakeRaised: taken when a preflop raise wins with no flop.
@@ -45,14 +45,25 @@
 
   // ---------- Startup ----------
   async function start() {
+    // If storage doesn't open within a few seconds, say why instead of showing "Loading" forever.
+    const slow = setTimeout(() => {
+      $app.innerHTML = `<div class="pad"><h2>Still starting…</h2>
+        <p>Another copy of Big O Tracker may be open (the installed app, or a Chrome tab with it).
+        Close all of them: open your recent-apps screen and swipe them away, and close the tab in Chrome. Then open the app again.</p>
+        <p class="muted small">Your hands and players are safe.</p></div>`;
+    }, 4000);
     try {
       const [players, hands] = await Promise.all([DB.getAll('players'), DB.getAll('hands')]);
       players.forEach((p) => { data.players[p.id] = p; });
       data.hands = hands.sort((a, b) => a.date - b.date);
     } catch (e) {
-      $app.innerHTML = '<p class="pad">Could not open storage on this phone: ' + esc(e.message) + '</p>';
+      clearTimeout(slow);
+      $app.innerHTML = '<div class="pad"><p>Could not open storage on this phone: ' + esc(e.message) + '</p>' +
+        '<p>Close every open copy of Big O Tracker (recent apps and Chrome tabs), then open it again. Your data is safe.</p></div>';
       return;
     }
+    clearTimeout(slow);
+    DB.movePhotos().catch(() => {});
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     if (current) tab = 'hand';
     render();
@@ -656,8 +667,8 @@
     }
     async function addNew() {
       const p = { id: uid('p'), name: q.trim(), notes: '', created: Date.now(), lastSeen: Date.now() };
+      try { await DB.put('players', p); } catch (e) { toast('Could not save player: ' + e.message); return; }
       data.players[p.id] = p;
-      await DB.put('players', p);
       assign(p.id);
     }
     function assign(pid) {

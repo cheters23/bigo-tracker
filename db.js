@@ -1,30 +1,64 @@
 // Big O Tracker: storage on the phone (IndexedDB for players and hands, localStorage for the table setup).
 (function (root) {
   'use strict';
+  // Players and hands live in one database, photos in another. Neither ever needs a version
+  // upgrade, so an older copy of the app left open (a Chrome tab, or the installed app in the
+  // background) can never block a newer one from starting.
   const DB_NAME = 'bigo-tracker';
-  let dbp = null;
+  const PHOTO_DB = 'bigo-tracker-photos';
+  const dbs = {};
 
-  function open() {
-    if (dbp) return dbp;
-    dbp = new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, 2);
-      req.onupgradeneeded = () => {
+  function openDb(name, setup) {
+    if (dbs[name]) return dbs[name];
+    dbs[name] = new Promise((resolve, reject) => {
+      // No version number: open whatever version is on the phone (a new database starts at 1).
+      const req = indexedDB.open(name);
+      req.onupgradeneeded = () => setup(req.result);
+      req.onsuccess = () => {
         const db = req.result;
-        if (!db.objectStoreNames.contains('players')) db.createObjectStore('players', { keyPath: 'id' });
-        if (!db.objectStoreNames.contains('hands')) db.createObjectStore('hands', { keyPath: 'id' });
-        if (!db.objectStoreNames.contains('photos')) {
-          const ps = db.createObjectStore('photos', { keyPath: 'id' });
-          ps.createIndex('handId', 'handId');
-        }
+        // If a future version ever needs to upgrade, let go so it isn't blocked.
+        db.onversionchange = () => { db.close(); location.reload(); };
+        resolve(db);
       };
-      req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error('blocked by another open copy of the app'));
     });
-    return dbp;
+    return dbs[name];
+  }
+
+  function openMain() {
+    return openDb(DB_NAME, (db) => {
+      if (!db.objectStoreNames.contains('players')) db.createObjectStore('players', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('hands')) db.createObjectStore('hands', { keyPath: 'id' });
+    });
+  }
+  function openPhotos() {
+    return openDb(PHOTO_DB, (db) => {
+      if (!db.objectStoreNames.contains('photos')) {
+        const ps = db.createObjectStore('photos', { keyPath: 'id' });
+        ps.createIndex('handId', 'handId');
+      }
+    });
+  }
+  function open(store) { return store === 'photos' ? openPhotos() : openMain(); }
+
+  // Version 1.1 kept photos inside the main database. Move any found there to the photo database.
+  async function movePhotos() {
+    const main = await openMain();
+    if (!main.objectStoreNames.contains('photos')) return 0;
+    const list = await new Promise((res) => {
+      const r = main.transaction('photos', 'readonly').objectStore('photos').getAll();
+      r.onsuccess = () => res(r.result); r.onerror = () => res([]);
+    });
+    if (!list.length) return 0;
+    const have = new Set((await photoIndex()).map((p) => p.id));
+    const todo = list.filter((p) => !have.has(p.id));
+    if (todo.length) await putMany('photos', todo);
+    return todo.length;
   }
 
   async function tx(store, mode, fn) {
-    const db = await open();
+    const db = await open(store);
     return new Promise((resolve, reject) => {
       const t = db.transaction(store, mode);
       const s = t.objectStore(store);
@@ -71,5 +105,5 @@
     else localStorage.setItem(key, JSON.stringify(value));
   }
 
-  root.DB = { getAll, put, putMany, del, delMany, photosForHand, photoIndex, loadLocal, saveLocal };
+  root.DB = { movePhotos, getAll, put, putMany, del, delMany, photosForHand, photoIndex, loadLocal, saveLocal };
 })(globalThis);
