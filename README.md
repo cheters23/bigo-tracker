@@ -17,6 +17,7 @@ all data on the phone. Nothing in this folder touches the simulator.
   in the same terms as `config/profiles/typical_live.toml` (e.g. preflop raise, fold to flop bet).
 - `players`, `hands`: the full record. Each hand = seats, button, stakes, the list of actions
   (F fold, X check, C call, B bet, R raise, A all-in), board and shown cards.
+Photos (board, own cards, showdown) are saved with each hand on the phone only, not in exports.
 Put exported files in `tracker\data\`. A later step can read them to tune the sim profile.
 
 ## Updating the app on the phone

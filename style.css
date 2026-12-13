@@ -94,6 +94,23 @@ textarea { width: 100%; min-height: 60px; background: #071510; color: var(--text
 .shown { margin: 6px 0; } .shown small { display: block; color: var(--muted); }
 .hist { font-size: 15px; } .hstreet { color: var(--gold); font-weight: 700; margin-top: 8px; }
 
-#toast { position: fixed; left: 50%; top: 14px; transform: translateX(-50%); background: #000d; padding: 10px 16px; border-radius: 20px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 20; }
+#toast { position: fixed; left: 50%; bottom: 250px; transform: translateX(-50%); background: #000d; padding: 10px 16px; border-radius: 20px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 20; }
 #toast.show { opacity: 1; }
 .nm .tag { align-self: flex-start; }
+
+/* board / my cards / photo bar */
+.cardbar { display: flex; gap: 6px; padding: 6px 8px 0; }
+.cardbar .cb { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 6px 8px; flex: 1; min-height: 54px; text-align: left; }
+.cardbar .cb small { color: var(--muted); font-size: 11px; }
+.cardbar .cb .card { font-size: 13px; min-width: 24px; padding: 1px 2px; }
+.cardbar .cb.need { border: 2px solid var(--gold); }
+.cardbar .cb .needtxt { color: var(--gold); }
+.cardbar .cam { flex: 0 0 64px; align-items: center; font-size: 22px; }
+.pad .cardbar { padding: 0; margin: 8px 0; }
+.photostrip { display: flex; gap: 6px; margin: 8px 0; } .photostrip button { flex: 1; font-size: 14px; padding: 10px 4px; }
+.viewer { background: #000; width: 100%; height: 100%; display: flex; flex-direction: column; padding-bottom: env(safe-area-inset-bottom); }
+.vhead { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; }
+.vhead button { background: none; border: none; font-size: 22px; }
+.vimg { flex: 1; overflow: auto; display: flex; align-items: center; justify-content: center; touch-action: pinch-zoom pan-x pan-y; }
+.vimg img { max-width: 100%; max-height: 100%; }
+#modal:has(.viewer) { align-items: stretch; background: #000; }

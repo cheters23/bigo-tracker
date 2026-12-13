@@ -1,7 +1,7 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.0.0';
+  const APP_VERSION = '1.1.0';
   const ME_ID = 'me';
   const STAKES = {
     '6/12': { sb: 2, bb: 6, small: 6, big: 12 },
@@ -89,7 +89,7 @@
       id: uid('h'), date: Date.now(), stakes: table.stakes,
       numSeats: table.numSeats, button: table.button, dealt, players,
       sb: table.sb, bb: table.bb, small: table.small, big: table.big, cap: table.cap,
-      actions: [], board: [], shown: {}, phase: 'play',
+      actions: [], board: [], shown: {}, photos: [], phase: 'play',
     };
     saveCurrent();
     render();
@@ -173,6 +173,7 @@
         <div><b>${STREET_NAME[st.street]}</b> · ${bets}</div>
         <div>Pot <b>${money(st.pot)}</b> <small>(${potBB.toFixed(1)} big bets)</small></div>
       </div>
+      ${cardBar(st)}
       <div class="seats">${rows}</div>
       <div class="actionbar">
         <div class="who">${toAct ? esc(pname(current.players[toAct])) + ' · ' + st.pos[toAct] + (st.owed > 0 ? ' · to call ' + money(st.owed) : '') : ''}</div>
@@ -191,6 +192,45 @@
     $app.querySelector('[data-do=undo]').addEventListener('click', undo);
     $app.querySelector('[data-do=handmenu]').addEventListener('click', handMenu);
     $app.querySelectorAll('.seatrow').forEach((el) => el.addEventListener('click', () => seatMenu(+el.dataset.seat, st)));
+    wireCardBar();
+  }
+
+  function heroSeat() {
+    const s = Object.keys(current.players).find((k) => current.players[k] === ME_ID);
+    return s ? +s : 0;
+  }
+
+  // Strip under the hand header: board, my cards, photos. Usable on any street.
+  function cardBar(st) {
+    const need = st.street >= 1 && current.board.length < st.street + 2;
+    const want = ['', 'flop', 'turn card', 'river card'][st.street];
+    const hs = heroSeat();
+    const mine = hs ? (current.shown[hs] || []) : [];
+    const n = (current.photos || []).length;
+    return `<div class="cardbar">
+      <button class="cb ${need ? 'need' : ''}" data-do="board"><small>Board</small>${current.board.length ? `<span class="cards">${cardsHtml(current.board)}</span>` : `<span class="muted">${need ? 'Tap to add ' + want : 'tap to add'}</span>`}${need && current.board.length ? `<small class="needtxt">+ ${want}</small>` : ''}</button>
+      ${hs ? `<button class="cb" data-do="mine"><small>My cards</small>${mine.length ? `<span class="cards">${cardsHtml(mine)}</span>` : '<span class="muted">tap to add</span>'}</button>` : ''}
+      <button class="cb cam" data-do="photo">📷<small>${n ? n + ' photo' + (n > 1 ? 's' : '') : 'Photo'}</small></button>
+    </div>`;
+  }
+
+  function wireCardBar() {
+    const b = $app.querySelector('[data-do=board]');
+    if (b) b.addEventListener('click', editBoard);
+    const m = $app.querySelector('[data-do=mine]');
+    if (m) m.addEventListener('click', () => {
+      const hs = heroSeat();
+      pickCards('Your cards', current.shown[hs] || [], 5, 5, usedCards(['shown', hs]), (cards) => {
+        if (cards.length) current.shown[hs] = cards; else delete current.shown[hs];
+        saveCurrent(); renderHand();
+      });
+    });
+    const p = $app.querySelector('[data-do=photo]');
+    if (p) p.addEventListener('click', photoMenu);
+  }
+
+  function editBoard() {
+    pickCards('Board (flop, turn, river in order)', current.board, 0, 5, usedCards(['board']), (cards) => { current.board = cards; saveCurrent(); renderHand(); });
   }
 
   function renderNoHand() {
@@ -223,7 +263,8 @@
   function handMenu() {
     menu('This hand', [
       ['Discard this hand (misdeal / mistake)', () => {
-        if (!confirm('Throw away this hand? Nothing from it will be saved.')) return;
+        if (!confirm('Throw away this hand? Nothing from it will be saved, including its photos.')) return;
+        if (current.photos && current.photos.length) DB.delMany('photos', current.photos);
         current = null; saveCurrent(); render();
       }],
       ['Start over (clear all actions)', () => { current.actions = []; current.phase = 'play'; saveCurrent(); render(); }],
@@ -246,8 +287,8 @@
       <div class="pad">
         <h2>Hand over</h2>
         <p>${winnerNote}</p>
-        <h3>Board <small class="muted">(optional)</small></h3>
-        <button class="sdrow" data-board="1"><span class="nm">Board</span><span class="cards">${current.board.length ? cardsHtml(current.board) : '<span class="muted">tap to enter</span>'}</span></button>
+        ${cardBar(st)}
+        ${photoStrip()}
         <h3>${st.result === 'showdown' ? 'Cards shown' : 'Did anyone show?'} <small class="muted">(skip anyone you didn't see)</small></h3>
         ${(st.result === 'showdown' ? live : []).map((s) => shownRow(s, '')).join('')}
         ${others.map((s) => shownRow(s, 'folded')).join('')}
@@ -264,9 +305,8 @@
         saveCurrent(); renderHand();
       });
     }));
-    $app.querySelector('[data-board]').addEventListener('click', () => {
-      pickCards('Board', current.board, 3, 5, usedCards(['board']), (cards) => { current.board = cards; saveCurrent(); renderHand(); });
-    });
+    wireCardBar();
+    wirePhotoStrip();
     $app.querySelector('[data-do=othershow]').addEventListener('click', () => {
       const opts = st.order.filter((s) => st.result !== 'showdown' || st.players[s].folded)
         .map((s) => [`${pname(current.players[s])} (${st.pos[s]})`, () => {
@@ -302,6 +342,113 @@
     current = null; saveCurrent();
     toast('Hand saved');
     newHand(); // go straight to the next hand
+  }
+
+  // ---------- Photos ----------
+  // Photos are saved on the phone with the hand they belong to, so the hand can be checked later.
+  function photoMenu() {
+    const n = (current.photos || []).length;
+    const opts = [
+      ['Take a photo now (camera)', () => addPhotos(true)],
+      ['Pick photos from the gallery (e.g. from glasses)', () => addPhotos(false)],
+    ];
+    if (n) opts.push([`See this hand's photos (${n})`, () => viewHandPhotos(current.id, true)]);
+    menu('Photos for this hand', opts);
+  }
+
+  function addPhotos(camera) {
+    const inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = 'image/*';
+    if (camera) inp.setAttribute('capture', 'environment'); else inp.multiple = true;
+    inp.addEventListener('change', async () => {
+      const files = Array.from(inp.files || []);
+      if (!files.length) return;
+      const st = Engine.replay(current);
+      const stage = current.phase === 'showdown' ? 'showdown' : STREET_NAME[st.street].toLowerCase();
+      let saved = 0;
+      for (const f of files) {
+        try {
+          const blob = await shrinkImage(f, 2000);
+          const ph = { id: uid('ph'), handId: current.id, stage, date: Date.now(), taken: f.lastModified || Date.now(), blob };
+          await DB.put('photos', ph);
+          (current.photos || (current.photos = [])).push(ph.id);
+          saved++;
+        } catch (e) { toast('Could not save a photo: ' + e.message); }
+      }
+      saveCurrent();
+      if (saved) toast(saved === 1 ? 'Photo saved with this hand' : saved + ' photos saved with this hand');
+      renderHand();
+    });
+    inp.click();
+  }
+
+  // Make photos smaller (long side at most `max` pixels) so the phone doesn't fill up. Cards stay readable.
+  async function shrinkImage(file, max) {
+    let bmp;
+    try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch (e) { return file; }
+    const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    if (scale === 1 && file.size < 1.5e6) { bmp.close && bmp.close(); return file; }
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close && bmp.close();
+    return new Promise((res) => c.toBlob((b) => res(b || file), 'image/jpeg', 0.88));
+  }
+
+  function photoStrip() {
+    const n = (current.photos || []).length;
+    return `<div class="photostrip">
+      <button data-ph="cam">📷 Take photo</button>
+      <button data-ph="gal">🖼 From gallery</button>
+      ${n ? `<button data-ph="view">See ${n} photo${n > 1 ? 's' : ''}</button>` : ''}
+    </div>`;
+  }
+  function wirePhotoStrip() {
+    const q = (k) => $app.querySelector(`[data-ph=${k}]`);
+    q('cam').addEventListener('click', () => addPhotos(true));
+    q('gal').addEventListener('click', () => addPhotos(false));
+    if (q('view')) q('view').addEventListener('click', () => viewHandPhotos(current.id, true));
+  }
+
+  let photoUrls = [];
+  function freePhotoUrls() { photoUrls.forEach((u) => URL.revokeObjectURL(u)); photoUrls = []; }
+
+  async function viewHandPhotos(handId, isCurrent, after) {
+    const list = (await DB.photosForHand(handId)).sort((a, b) => a.date - b.date);
+    freePhotoUrls();
+    if (!list.length) { toast('No photos for this hand'); if (after) after(); return; }
+    let i = 0;
+    function draw() {
+      const ph = list[i];
+      const url = URL.createObjectURL(ph.blob); photoUrls.push(url);
+      $modal.innerHTML = `<div class="viewer">
+        <div class="vhead"><span>${i + 1} / ${list.length} · ${esc(ph.stage)} · ${new Date(ph.taken || ph.date).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>
+          <button data-v="close">✕</button></div>
+        <div class="vimg"><img src="${url}" alt="hand photo"></div>
+        <div class="sheetbtns">
+          <button data-v="prev" ${i === 0 ? 'disabled' : ''}>‹ Prev</button>
+          <button data-v="del">Delete</button>
+          <button data-v="next" ${i === list.length - 1 ? 'disabled' : ''}>Next ›</button>
+        </div></div>`;
+      $modal.classList.add('open');
+      const on = (k, f) => $modal.querySelector(`[data-v=${k}]`).addEventListener('click', f);
+      on('close', () => { closeModal(); freePhotoUrls(); if (after) after(); });
+      on('prev', () => { i--; draw(); });
+      on('next', () => { i++; draw(); });
+      on('del', async () => {
+        if (!confirm('Delete this photo?')) return;
+        await DB.del('photos', ph.id);
+        list.splice(i, 1);
+        const owner = isCurrent ? current : data.hands.find((h) => h.id === handId);
+        if (owner && owner.photos) {
+          owner.photos = owner.photos.filter((x) => x !== ph.id);
+          if (isCurrent) saveCurrent(); else DB.put('hands', owner);
+        }
+        if (!list.length) { closeModal(); freePhotoUrls(); if (isCurrent) renderHand(); else if (after) after(); return; }
+        i = Math.min(i, list.length - 1); draw();
+      });
+    }
+    draw();
   }
 
   // ---------- Card picker ----------
@@ -563,6 +710,10 @@
         <button class="big wide" data-do="export">Export everything (backup + stats)</button>
         <p class="muted small">Makes one file with every hand, every player and the opponent averages for the simulator. Save it to Google Drive or email it to yourself, then copy it into the BigOSim\\tracker\\data folder.</p>
         <button class="wide" data-do="csv">Export player stats as a spreadsheet (CSV)</button>
+        <h3>Photos</h3>
+        <p class="small" id="photoinfo">Counting photos…</p>
+        <div class="smallbtns"><button data-do="oldphotos">Delete old photos…</button><button data-do="allphotos">Delete all photos</button></div>
+        <p class="muted small">Photos stay on this phone only and are not part of the export file.</p>
         <h3>Restore</h3>
         <button class="wide" data-do="import">Load a backup file</button>
         <input type="file" id="importfile" accept=".json,application/json" hidden>
@@ -577,6 +728,33 @@
     $app.querySelector('[data-do=import]').addEventListener('click', () => fi.click());
     fi.addEventListener('change', () => { if (fi.files[0]) importFile(fi.files[0]); });
     $app.querySelectorAll('[data-hand]').forEach((el) => el.addEventListener('click', () => handDetail(el.dataset.hand)));
+    DB.photoIndex().then((idx) => {
+      const el = document.getElementById('photoinfo');
+      if (!el) return;
+      const mb = idx.reduce((a, p) => a + p.size, 0) / 1e6;
+      el.textContent = `${idx.length} photos saved, using ${mb.toFixed(1)} MB.`;
+    });
+    $app.querySelector('[data-do=oldphotos]').addEventListener('click', () => {
+      const v = prompt('Delete photos older than how many days? (Hands and stats are kept.)', '30');
+      const days = Number(v);
+      if (!v || !(days >= 0)) return;
+      clearPhotos(Date.now() - days * 864e5);
+    });
+    $app.querySelector('[data-do=allphotos]').addEventListener('click', () => {
+      if (confirm('Delete every saved photo? Hands and stats are kept.')) clearPhotos(Infinity);
+    });
+  }
+
+  async function clearPhotos(before) {
+    const keep = new Set(current && current.photos ? current.photos : []);
+    const idx = (await DB.photoIndex()).filter((p) => p.date < before && !keep.has(p.id));
+    const gone = new Set(idx.map((p) => p.id));
+    await DB.delMany('photos', [...gone]);
+    const changed = data.hands.filter((h) => (h.photos || []).some((x) => gone.has(x)));
+    changed.forEach((h) => { h.photos = h.photos.filter((x) => !gone.has(x)); });
+    await DB.putMany('hands', changed);
+    toast(`Deleted ${gone.size} photos`);
+    render();
   }
 
   function handLine(h) {
@@ -600,11 +778,15 @@
     Object.keys(h.shown || {}).forEach((s) => lines.push(`<div>${esc(pname(h.players[s]))} showed <span class="cards">${cardsHtml(h.shown[s])}</span></div>`));
     $modal.innerHTML = `<div class="sheet tall"><div class="sheethead"><b>Hand ${new Date(h.date).toLocaleString()}</b></div>
       <div class="hist">${lines.join('')}</div>
+      ${(h.photos || []).length ? `<button class="wide" data-m="photos">📷 See ${h.photos.length} photo${h.photos.length > 1 ? 's' : ''}</button>` : ''}
       <div class="sheetbtns"><button data-m="del">Delete hand</button><button class="go" data-m="close">Close</button></div></div>`;
     $modal.classList.add('open');
     $modal.querySelector('[data-m=close]').addEventListener('click', closeModal);
+    const pb = $modal.querySelector('[data-m=photos]');
+    if (pb) pb.addEventListener('click', () => viewHandPhotos(id, false, () => handDetail(id)));
     $modal.querySelector('[data-m=del]').addEventListener('click', async () => {
-      if (!confirm('Delete this hand for good?')) return;
+      if (!confirm('Delete this hand for good, with its photos?')) return;
+      if ((h.photos || []).length) await DB.delMany('photos', h.photos);
       await DB.del('hands', id);
       data.hands = data.hands.filter((x) => x.id !== id);
       invalidateStats(); closeModal(); render();
