@@ -1,0 +1,689 @@
+// Big O Tracker: screens and app logic.
+(function () {
+  'use strict';
+  const APP_VERSION = '1.0.0';
+  const ME_ID = 'me';
+  const STAKES = {
+    '6/12': { sb: 2, bb: 6, small: 6, big: 12 },
+    '8/16': { sb: 3, bb: 8, small: 8, big: 16 },
+    '10/20': { sb: 5, bb: 10, small: 10, big: 20 },
+  };
+  const RANKS = ['A', 'K', 'Q', 'J', 'T', '9', '8', '7', '6', '5', '4', '3', '2'];
+  const SUITS = ['s', 'h', 'd', 'c'];
+  const SUIT_SYM = { s: '♠', h: '♥', d: '♦', c: '♣' };
+  const ACT_WORD = { F: 'Fold', X: 'Check', C: 'Call', B: 'Bet', R: 'Raise', A: 'All-in' };
+  const STREET_NAME = ['Preflop', 'Flop', 'Turn', 'River'];
+
+  // ---------- State ----------
+  const data = { players: {}, hands: [] };
+  let table = DB.loadLocal('bigo.table', null) || {
+    numSeats: 8, stakes: '6/12', ...STAKES['6/12'], cap: 4, button: 1, seats: {},
+  };
+  let current = DB.loadLocal('bigo.current', null); // hand in progress
+  let tab = 'hand';
+  let statsCache = null;
+  let playerView = null; // { id, pos }
+
+  function saveTable() { DB.saveLocal('bigo.table', table); }
+  function saveCurrent() { DB.saveLocal('bigo.current', current); }
+  function seat(n) { return table.seats[n] || (table.seats[n] = { pid: null, out: false }); }
+  function uid(prefix) { return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+  function cardsTitle(pid) { return pid === ME_ID ? 'Your cards' : pname(pid) + "'s cards"; }
+  function pname(pid) { if (!pid) return 'Empty'; if (pid === ME_ID) return 'Me'; return (data.players[pid] && data.players[pid].name) || '?'; }
+  function money(x) { return '$' + (Math.round(x * 100) / 100); }
+  function cardHtml(c) { return c ? `<span class="card s-${c[1]}">${c[0] === 'T' ? '10' : c[0]}${SUIT_SYM[c[1]]}</span>` : '<span class="card empty">?</span>'; }
+  function cardsHtml(list, n) { const out = []; for (let i = 0; i < (n || list.length); i++) out.push(cardHtml(list[i])); return out.join(''); }
+  function invalidateStats() { statsCache = null; }
+  function stats() { return statsCache || (statsCache = Stats.compute(data.hands)); }
+
+  const $app = document.getElementById('app');
+  const $modal = document.getElementById('modal');
+
+  // ---------- Startup ----------
+  async function start() {
+    try {
+      const [players, hands] = await Promise.all([DB.getAll('players'), DB.getAll('hands')]);
+      players.forEach((p) => { data.players[p.id] = p; });
+      data.hands = hands.sort((a, b) => a.date - b.date);
+    } catch (e) {
+      $app.innerHTML = '<p class="pad">Could not open storage on this phone: ' + esc(e.message) + '</p>';
+      return;
+    }
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    if (current) tab = 'hand';
+    render();
+  }
+
+  // ---------- Navigation ----------
+  document.getElementById('nav').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-tab]');
+    if (!b) return;
+    tab = b.dataset.tab;
+    if (tab !== 'players') playerView = null;
+    render();
+  });
+
+  function render() {
+    document.querySelectorAll('#nav [data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
+    if (tab === 'hand') renderHand();
+    else if (tab === 'table') renderTable();
+    else if (tab === 'players') (playerView ? renderPlayer() : renderPlayers());
+    else renderMore();
+  }
+
+  // ---------- Hand screen ----------
+  function dealtSeats() {
+    const out = [];
+    for (let s = 1; s <= table.numSeats; s++) { const x = seat(s); if (x.pid && !x.out) out.push(s); }
+    return out;
+  }
+
+  function newHand() {
+    const dealt = dealtSeats();
+    if (dealt.length < 2) { tab = 'table'; render(); toast('Seat at least 2 players first'); return; }
+    if (!dealt.includes(table.button)) table.button = nextOccupied(table.button);
+    const players = {};
+    dealt.forEach((s) => { players[s] = seat(s).pid; });
+    current = {
+      id: uid('h'), date: Date.now(), stakes: table.stakes,
+      numSeats: table.numSeats, button: table.button, dealt, players,
+      sb: table.sb, bb: table.bb, small: table.small, big: table.big, cap: table.cap,
+      actions: [], board: [], shown: {}, phase: 'play',
+    };
+    saveCurrent();
+    render();
+  }
+
+  function nextOccupied(from) {
+    for (let i = 1; i <= table.numSeats; i++) {
+      const s = ((from - 1 + i) % table.numSeats) + 1;
+      const x = seat(s);
+      if (x.pid && !x.out) return s;
+    }
+    return from;
+  }
+
+  function act(seatNo, a) {
+    current.actions.push({ seat: seatNo, act: a });
+    const st = Engine.replay(current);
+    if (st.error) { current.actions.pop(); toast(st.error); return; }
+    if (navigator.vibrate) navigator.vibrate(15);
+    saveCurrent();
+    renderHand();
+  }
+
+  function undo() {
+    if (!current) return;
+    if (current.phase === 'showdown') { current.phase = 'play'; }
+    if (current.actions.length) current.actions.pop();
+    saveCurrent();
+    renderHand();
+  }
+
+  // A hand with no actions yet always follows the current table setup.
+  function refreshFreshHand() {
+    if (!current || current.actions.length || current.phase !== 'play') return;
+    const dealt = dealtSeats();
+    if (dealt.length < 2) return;
+    if (!dealt.includes(table.button)) table.button = nextOccupied(table.button);
+    const players = {};
+    dealt.forEach((s) => { players[s] = seat(s).pid; });
+    Object.assign(current, {
+      stakes: table.stakes, numSeats: table.numSeats, button: table.button, dealt, players,
+      sb: table.sb, bb: table.bb, small: table.small, big: table.big, cap: table.cap, date: Date.now(),
+    });
+    saveCurrent();
+  }
+
+  function renderHand() {
+    refreshFreshHand();
+    if (!current) return renderNoHand();
+    const st = Engine.replay(current);
+    if (st.done && current.phase !== 'showdown') { current.phase = 'showdown'; saveCurrent(); }
+    if (current.phase === 'showdown') return renderShowdown(st);
+
+    const lastAct = {};
+    st.events.forEach((e) => { if (e.street === st.street) lastAct[e.seat] = e; });
+    const folded = {};
+    st.events.forEach((e) => { if (e.act === 'F') folded[e.seat] = STREET_NAME[e.street]; });
+    const b = Engine.buttonLabels(st);
+    const toAct = st.toAct;
+    const potBB = st.pot / current.big;
+
+    const rows = st.order.map((s) => {
+      const p = st.players[s];
+      const la = lastAct[s];
+      let status = '';
+      if (p.folded) status = `<span class="muted">folded ${folded[s] ? folded[s].toLowerCase() : ''}</span>`;
+      else if (p.allin) status = '<span class="tag">all-in</span>';
+      else if (la) status = `<span class="act a-${la.act}">${ACT_WORD[la.act]}</span>`;
+      else if (st.street === 0 && s === st.bbSeat) status = '<span class="muted">big blind</span>';
+      else if (st.street === 0 && s === st.sbSeat) status = '<span class="muted">small blind</span>';
+      return `<button class="seatrow ${s === toAct ? 'toact' : ''} ${p.folded ? 'folded' : ''}" data-seat="${s}">
+        <span class="pos">${st.pos[s]}</span>
+        <span class="nm">${esc(pname(current.players[s]))}${current.players[s] === ME_ID ? ' <span class="tag">you</span>' : ''}<small>seat ${s}</small></span>
+        <span class="st">${s === toAct ? '<b>TO ACT</b>' : status}</span>
+      </button>`;
+    }).join('');
+
+    const bets = st.level === 0 ? 'no bet' : st.level + (st.level === 1 ? ' bet' : ' bets') + (st.canRaise ? '' : ' (capped)');
+    $app.innerHTML = `
+      <div class="handhead">
+        <div><b>${STREET_NAME[st.street]}</b> · ${bets}</div>
+        <div>Pot <b>${money(st.pot)}</b> <small>(${potBB.toFixed(1)} big bets)</small></div>
+      </div>
+      <div class="seats">${rows}</div>
+      <div class="actionbar">
+        <div class="who">${toAct ? esc(pname(current.players[toAct])) + ' · ' + st.pos[toAct] + (st.owed > 0 ? ' · to call ' + money(st.owed) : '') : ''}</div>
+        <div class="bigbtns">
+          <button class="big fold" data-act="F">${b.fold}</button>
+          <button class="big call" data-act="${b.callAct}">${b.call}</button>
+          <button class="big raise" data-act="${b.raiseAct}" ${b.canRaise ? '' : 'disabled'}>${b.raise}${b.raiseSub ? `<small>${b.raiseSub}</small>` : ''}</button>
+        </div>
+        <div class="smallbtns">
+          <button data-do="undo" ${current.actions.length ? '' : 'disabled'}>↶ Undo</button>
+          <button data-do="handmenu">Hand menu…</button>
+        </div>
+      </div>`;
+
+    $app.querySelectorAll('[data-act]').forEach((el) => el.addEventListener('click', () => act(toAct, el.dataset.act)));
+    $app.querySelector('[data-do=undo]').addEventListener('click', undo);
+    $app.querySelector('[data-do=handmenu]').addEventListener('click', handMenu);
+    $app.querySelectorAll('.seatrow').forEach((el) => el.addEventListener('click', () => seatMenu(+el.dataset.seat, st)));
+  }
+
+  function renderNoHand() {
+    const dealt = dealtSeats();
+    const last = data.hands[data.hands.length - 1];
+    const today = data.hands.filter((h) => new Date(h.date).toDateString() === new Date().toDateString()).length;
+    $app.innerHTML = `
+      <div class="pad center">
+        <h2>Ready for the next hand</h2>
+        <p>${dealt.length} players dealt in · ${esc(table.stakes)} · button on seat ${table.button} (${esc(pname(seat(table.button).pid))})</p>
+        <button class="big wide go" data-do="deal">Deal next hand</button>
+        <p class="muted">${today} hands tracked today · ${data.hands.length} total${last ? '' : ''}</p>
+        <p class="muted small">Player changed seats or left? Fix it on the Table tab first.</p>
+      </div>`;
+    $app.querySelector('[data-do=deal]').addEventListener('click', newHand);
+  }
+
+  function seatMenu(s, st) {
+    const p = st.players[s];
+    const name = pname(current.players[s]);
+    const opts = [];
+    if (!p.folded && !st.done) {
+      opts.push(['Folded out of turn / I missed their fold', () => act(s, 'F')]);
+      if (s === st.toAct) opts.push(['All-in (stops acting)', () => act(s, 'A')]);
+    }
+    if (current.players[s] !== ME_ID) opts.push(['View this player\'s stats', () => { tab = 'players'; playerView = { id: current.players[s], pos: 'All' }; render(); }]);
+    menu(`${esc(name)} · seat ${s} · ${st.pos[s]}`, opts);
+  }
+
+  function handMenu() {
+    menu('This hand', [
+      ['Discard this hand (misdeal / mistake)', () => {
+        if (!confirm('Throw away this hand? Nothing from it will be saved.')) return;
+        current = null; saveCurrent(); render();
+      }],
+      ['Start over (clear all actions)', () => { current.actions = []; current.phase = 'play'; saveCurrent(); render(); }],
+    ]);
+  }
+
+  // ---------- Showdown / end of hand ----------
+  function renderShowdown(st) {
+    const live = st.order.filter((s) => !st.players[s].folded);
+    const winnerNote = st.result === 'uncontested'
+      ? `${esc(pname(current.players[live[0]]))} wins ${money(st.pot)} uncontested.`
+      : `Showdown · pot ${money(st.pot)} · ${live.length} players`;
+    const shownRow = (s, label) => `
+      <button class="sdrow" data-cards="${s}">
+        <span class="nm">${esc(pname(current.players[s]))} <small>${st.pos[s]}${label ? ' · ' + label : ''}</small></span>
+        <span class="cards">${current.shown[s] && current.shown[s].length ? cardsHtml(current.shown[s], 5) : '<span class="muted">tap to enter cards</span>'}</span>
+      </button>`;
+    const others = st.order.filter((s) => st.players[s].folded && current.shown[s] && current.shown[s].length);
+    $app.innerHTML = `
+      <div class="pad">
+        <h2>Hand over</h2>
+        <p>${winnerNote}</p>
+        <h3>Board <small class="muted">(optional)</small></h3>
+        <button class="sdrow" data-board="1"><span class="nm">Board</span><span class="cards">${current.board.length ? cardsHtml(current.board) : '<span class="muted">tap to enter</span>'}</span></button>
+        <h3>${st.result === 'showdown' ? 'Cards shown' : 'Did anyone show?'} <small class="muted">(skip anyone you didn't see)</small></h3>
+        ${(st.result === 'showdown' ? live : []).map((s) => shownRow(s, '')).join('')}
+        ${others.map((s) => shownRow(s, 'folded')).join('')}
+        <button class="link" data-do="othershow">+ Someone else showed their cards</button>
+        <div class="endbtns">
+          <button class="big wide go" data-do="save">Save hand &amp; next</button>
+          <button data-do="back">↶ Back (undo last action)</button>
+        </div>
+      </div>`;
+    $app.querySelectorAll('[data-cards]').forEach((el) => el.addEventListener('click', () => {
+      const s = +el.dataset.cards;
+      pickCards(cardsTitle(current.players[s]), current.shown[s] || [], 5, 5, usedCards(['shown', s]), (cards) => {
+        if (cards.length) current.shown[s] = cards; else delete current.shown[s];
+        saveCurrent(); renderHand();
+      });
+    }));
+    $app.querySelector('[data-board]').addEventListener('click', () => {
+      pickCards('Board', current.board, 3, 5, usedCards(['board']), (cards) => { current.board = cards; saveCurrent(); renderHand(); });
+    });
+    $app.querySelector('[data-do=othershow]').addEventListener('click', () => {
+      const opts = st.order.filter((s) => st.result !== 'showdown' || st.players[s].folded)
+        .map((s) => [`${pname(current.players[s])} (${st.pos[s]})`, () => {
+          pickCards(cardsTitle(current.players[s]), current.shown[s] || [], 5, 5, usedCards(['shown', s]), (cards) => {
+            if (cards.length) current.shown[s] = cards; else delete current.shown[s];
+            saveCurrent(); renderHand();
+          });
+        }]);
+      menu('Who showed?', opts);
+    });
+    $app.querySelector('[data-do=save]').addEventListener('click', saveHand);
+    $app.querySelector('[data-do=back]').addEventListener('click', undo);
+  }
+
+  function usedCards(except) {
+    const used = new Set();
+    if (!(except[0] === 'board')) current.board.forEach((c) => used.add(c));
+    Object.keys(current.shown).forEach((s) => {
+      if (except[0] === 'shown' && +s === except[1]) return;
+      current.shown[s].forEach((c) => used.add(c));
+    });
+    return used;
+  }
+
+  async function saveHand() {
+    const h = Object.assign({}, current);
+    delete h.phase;
+    try { await DB.put('hands', h); } catch (e) { toast('Save failed: ' + e.message); return; }
+    data.hands.push(h);
+    invalidateStats();
+    table.button = nextOccupied(current.button);
+    saveTable();
+    current = null; saveCurrent();
+    toast('Hand saved');
+    newHand(); // go straight to the next hand
+  }
+
+  // ---------- Card picker ----------
+  function pickCards(title, initial, min, max, used, done) {
+    let sel = initial.slice();
+    function draw() {
+      const grid = (ranks) => `<div class="cgrid" style="grid-template-columns:repeat(${ranks.length},1fr)">` +
+        SUITS.map((su) => ranks.map((r) => {
+          const c = r + su;
+          const on = sel.includes(c);
+          const dis = used.has(c) && !on;
+          return `<button class="cbtn s-${su} ${on ? 'on' : ''}" data-c="${c}" ${dis ? 'disabled' : ''}>${r === 'T' ? '10' : r}<i>${SUIT_SYM[su]}</i></button>`;
+        }).join('')).join('') + '</div>';
+      $modal.innerHTML = `<div class="sheet">
+        <div class="sheethead"><b>${esc(title)}</b><span>${sel.length}/${max}</span></div>
+        <div class="picked">${cardsHtml(sel, max)}</div>
+        ${grid(RANKS.slice(0, 7))}${grid(RANKS.slice(7))}
+        <div class="sheetbtns">
+          <button data-m="clear">Clear</button>
+          <button data-m="cancel">Cancel</button>
+          <button class="go" data-m="ok" ${sel.length === 0 || sel.length >= min ? '' : 'disabled'}>Done</button>
+        </div></div>`;
+      $modal.classList.add('open');
+      $modal.querySelectorAll('[data-c]').forEach((el) => el.addEventListener('click', () => {
+        const c = el.dataset.c;
+        if (sel.includes(c)) sel = sel.filter((x) => x !== c);
+        else if (sel.length < max) sel.push(c);
+        draw();
+      }));
+      $modal.querySelector('[data-m=clear]').addEventListener('click', () => { sel = []; draw(); });
+      $modal.querySelector('[data-m=cancel]').addEventListener('click', closeModal);
+      $modal.querySelector('[data-m=ok]').addEventListener('click', () => { closeModal(); done(sel); });
+    }
+    draw();
+  }
+
+  // ---------- Menus, prompts ----------
+  function menu(title, opts) {
+    $modal.innerHTML = `<div class="sheet"><div class="sheethead"><b>${title}</b></div>
+      ${opts.map((o, i) => `<button class="menuitem" data-i="${i}">${esc(o[0])}</button>`).join('')}
+      <button class="menuitem muted" data-i="x">Cancel</button></div>`;
+    $modal.classList.add('open');
+    $modal.querySelectorAll('[data-i]').forEach((el) => el.addEventListener('click', () => {
+      closeModal();
+      if (el.dataset.i !== 'x') opts[+el.dataset.i][1]();
+    }));
+  }
+  function closeModal() { $modal.classList.remove('open'); $modal.innerHTML = ''; }
+  $modal.addEventListener('click', (e) => { if (e.target === $modal) closeModal(); });
+
+  let toastTimer;
+  function toast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg; t.classList.add('show');
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 1800);
+  }
+
+  // ---------- Table setup ----------
+  function renderTable() {
+    const rows = [];
+    for (let s = 1; s <= table.numSeats; s++) {
+      const x = seat(s);
+      rows.push(`<div class="trow ${x.pid ? '' : 'empty'}">
+        <button class="dbtn ${table.button === s ? 'on' : ''}" data-btn="${s}" title="Dealer button">D</button>
+        <button class="tname" data-pick="${s}"><small>Seat ${s}</small>${esc(pname(x.pid))}${x.pid === ME_ID ? ' <span class="tag">you</span>' : ''}</button>
+        ${x.pid ? `<button class="outbtn ${x.out ? 'on' : ''}" data-out="${s}">${x.out ? 'Sitting out' : 'In'}</button>` : '<span class="outbtn ghost"></span>'}
+      </div>`);
+    }
+    const stakeBtns = Object.keys(STAKES).map((k) => `<button class="chip ${table.stakes === k ? 'on' : ''}" data-stakes="${k}">$${k}</button>`).join('');
+    $app.innerHTML = `
+      <div class="pad">
+        ${current && current.actions.length ? '<p class="warn">A hand is in progress. Changes here apply from the next hand.</p>' : ''}
+        <h3>Stakes</h3>
+        <div class="chips">${stakeBtns}</div>
+        <p class="muted small">Blinds $${table.sb} / $${table.bb}, bets $${table.small} / $${table.big}. <button class="link" data-do="custom">Change</button></p>
+        <h3>Seats <small class="muted">tap a name to change it · D = dealer button</small></h3>
+        ${rows.join('')}
+        <div class="chips">
+          <span class="small">Seats at table:</span>
+          ${[6, 7, 8, 9, 10].map((n) => `<button class="chip ${table.numSeats === n ? 'on' : ''}" data-num="${n}">${n}</button>`).join('')}
+        </div>
+        <div class="chips">
+          <span class="small">Bet cap per street:</span>
+          ${[4, 5].map((n) => `<button class="chip ${table.cap === n ? 'on' : ''}" data-cap="${n}">${n} bets</button>`).join('')}
+        </div>
+        <button class="big wide go" data-do="tohand">${current ? 'Back to hand' : 'Done, go to hand'}</button>
+      </div>`;
+    $app.querySelectorAll('[data-btn]').forEach((el) => el.addEventListener('click', () => { table.button = +el.dataset.btn; saveTable(); renderTable(); }));
+    $app.querySelectorAll('[data-out]').forEach((el) => el.addEventListener('click', () => { const x = seat(+el.dataset.out); x.out = !x.out; saveTable(); renderTable(); }));
+    $app.querySelectorAll('[data-pick]').forEach((el) => el.addEventListener('click', () => pickPlayer(+el.dataset.pick)));
+    $app.querySelectorAll('[data-stakes]').forEach((el) => el.addEventListener('click', () => {
+      table.stakes = el.dataset.stakes; Object.assign(table, STAKES[table.stakes]); saveTable(); renderTable();
+    }));
+    $app.querySelectorAll('[data-num]').forEach((el) => el.addEventListener('click', () => {
+      table.numSeats = +el.dataset.num;
+      if (table.button > table.numSeats) table.button = 1;
+      saveTable(); renderTable();
+    }));
+    $app.querySelectorAll('[data-cap]').forEach((el) => el.addEventListener('click', () => { table.cap = +el.dataset.cap; saveTable(); renderTable(); }));
+    $app.querySelector('[data-do=custom]').addEventListener('click', customStakes);
+    $app.querySelector('[data-do=tohand]').addEventListener('click', () => { tab = 'hand'; render(); });
+  }
+
+  function customStakes() {
+    const v = prompt('Small blind, big blind, small bet, big bet (in dollars, separated by spaces)',
+      `${table.sb} ${table.bb} ${table.small} ${table.big}`);
+    if (!v) return;
+    const n = v.trim().split(/[\s,\/]+/).map(Number);
+    if (n.length !== 4 || n.some((x) => !(x > 0))) { toast('Enter 4 numbers, like 2 6 6 12'); return; }
+    [table.sb, table.bb, table.small, table.big] = n;
+    table.stakes = `${table.small}/${table.big}`;
+    saveTable(); renderTable();
+  }
+
+  function seatedElsewhere(pid, s) {
+    for (let k = 1; k <= table.numSeats; k++) if (k !== s && seat(k).pid === pid) return k;
+    return 0;
+  }
+
+  function pickPlayer(s) {
+    let q = '';
+    function draw() {
+      const list = Object.values(data.players)
+        .filter((p) => !p.mergedInto && p.name.toLowerCase().includes(q.toLowerCase()))
+        .sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0))
+        .slice(0, 40);
+      const exact = Object.values(data.players).some((p) => !p.mergedInto && p.name.toLowerCase() === q.trim().toLowerCase());
+      $modal.innerHTML = `<div class="sheet tall">
+        <div class="sheethead"><b>Seat ${s}</b></div>
+        <input id="pq" type="text" placeholder="Type a name or description (e.g. Red hat Mike)" value="${esc(q)}" autocomplete="off">
+        ${q.trim() && !exact ? `<button class="menuitem go" data-new="1">+ Add new player "${esc(q.trim())}"</button>` : ''}
+        <div class="plist">${list.map((p) => {
+          const other = seatedElsewhere(p.id, s);
+          return `<button class="menuitem" data-pid="${p.id}">${esc(p.name)}${other ? ` <small class="muted">(now in seat ${other}, will move)</small>` : ''}</button>`;
+        }).join('')}</div>
+        <button class="menuitem" data-pid="${ME_ID}">Me (this is my seat)</button>
+        <button class="menuitem" data-pid="">Empty seat</button>
+        <button class="menuitem muted" data-x="1">Cancel</button>
+      </div>`;
+      $modal.classList.add('open');
+      const inp = $modal.querySelector('#pq');
+      inp.addEventListener('input', () => { q = inp.value; draw(); const i2 = $modal.querySelector('#pq'); i2.focus(); i2.setSelectionRange(q.length, q.length); });
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter' && q.trim()) $modal.querySelector('[data-new]') ? addNew() : null; });
+      const nb = $modal.querySelector('[data-new]');
+      if (nb) nb.addEventListener('click', addNew);
+      $modal.querySelectorAll('[data-pid]').forEach((el) => el.addEventListener('click', () => assign(el.dataset.pid || null)));
+      $modal.querySelector('[data-x]').addEventListener('click', closeModal);
+    }
+    async function addNew() {
+      const p = { id: uid('p'), name: q.trim(), notes: '', created: Date.now(), lastSeen: Date.now() };
+      data.players[p.id] = p;
+      await DB.put('players', p);
+      assign(p.id);
+    }
+    function assign(pid) {
+      if (pid) { const other = seatedElsewhere(pid, s); if (other) seat(other).pid = null; }
+      seat(s).pid = pid; seat(s).out = false;
+      if (pid && data.players[pid]) { data.players[pid].lastSeen = Date.now(); DB.put('players', data.players[pid]); }
+      saveTable(); closeModal(); renderTable();
+    }
+    draw();
+    setTimeout(() => { const i = $modal.querySelector('#pq'); if (i) i.focus(); }, 50);
+  }
+
+  // ---------- Players ----------
+  function fmtPct(num, den) {
+    if (den === null) return `<b>${num}</b>`;
+    if (!den) return '<span class="muted">–</span>';
+    return `<b>${Math.round((100 * num) / den)}%</b> <small class="muted">${num}/${den}</small>`;
+  }
+
+  function opponentsRecord() {
+    const s = stats();
+    return Stats.combine(Object.keys(s.byPlayer).filter((id) => id !== ME_ID).map((id) => s.byPlayer[id]));
+  }
+
+  function renderPlayers() {
+    const s = stats();
+    const opp = opponentsRecord().all;
+    const list = Object.values(data.players).filter((p) => !p.mergedInto).map((p) => ({ p, r: s.byPlayer[p.id] }))
+      .sort((a, b) => ((b.r ? b.r.all.hands : 0) - (a.r ? a.r.all.hands : 0)));
+    const short = (st) => st ? `${Math.round(100 * st.vpip / Math.max(1, st.hands))}% / ${Math.round(100 * st.pfr / Math.max(1, st.hands))}%` : '–';
+    $app.innerHTML = `
+      <div class="pad">
+        <button class="prow opp" data-pid="__opp">
+          <span class="nm">All opponents <small>${opp.hands} player-hands</small></span>
+          <span class="nums">${short(opp.hands ? opp : null)}</span>
+        </button>
+        <p class="muted small">Numbers are VPIP / preflop raise. Tap a player for everything.</p>
+        ${list.map(({ p, r }) => `<button class="prow" data-pid="${p.id}">
+          <span class="nm">${esc(p.name)} <small>${r ? r.all.hands : 0} hands</small></span>
+          <span class="nums">${short(r && r.all.hands ? r.all : null)}</span></button>`).join('') || '<p class="muted">No players yet. Add them on the Table tab.</p>'}
+        ${s.byPlayer[ME_ID] ? `<button class="prow" data-pid="${ME_ID}"><span class="nm">Me <small>${s.byPlayer[ME_ID].all.hands} hands</small></span><span class="nums">${short(s.byPlayer[ME_ID].all)}</span></button>` : ''}
+      </div>`;
+    $app.querySelectorAll('[data-pid]').forEach((el) => el.addEventListener('click', () => { playerView = { id: el.dataset.pid, pos: 'All' }; render(); }));
+  }
+
+  function renderPlayer() {
+    const id = playerView.id;
+    const s = stats();
+    const isOpp = id === '__opp';
+    const rec = isOpp ? opponentsRecord() : (s.byPlayer[id] || { all: Stats.blank(), byPos: {} });
+    const p = data.players[id];
+    const name = isOpp ? 'All opponents' : pname(id);
+    const posList = ['All', 'SB', 'BB', 'UTG', 'UTG1', 'UTG2', 'MP', 'MP2', 'HJ', 'CO', 'BTN'].filter((x) => x === 'All' || rec.byPos[x]);
+    const cur = rec.byPos[playerView.pos] && playerView.pos !== 'All' ? rec.byPos[playerView.pos] : rec.all;
+    const shown = isOpp ? [] : (s.shown[id] || []).slice().reverse();
+    $app.innerHTML = `
+      <div class="pad">
+        <button class="link" data-do="backlist">‹ All players</button>
+        <h2>${esc(name)}</h2>
+        ${p ? `<textarea id="notes" placeholder="Notes about this player">${esc(p.notes || '')}</textarea>` : ''}
+        <div class="chips">${posList.map((x) => `<button class="chip ${playerView.pos === x ? 'on' : ''}" data-pos="${x}">${x}</button>`).join('')}</div>
+        <table class="stats">${Stats.rows(cur).map((r) => `<tr><td>${r[0]}${r[3] ? `<small>${r[3]}</small>` : ''}</td><td>${fmtPct(r[1], r[2])}</td></tr>`).join('')}</table>
+        ${shown.length ? `<h3>Hands shown (${shown.length})</h3>` + shown.slice(0, 50).map((x) => `<div class="shown"><span class="cards">${cardsHtml(x.cards)}</span><small>${x.pos} · ${new Date(x.date).toLocaleDateString()}${x.board.length ? ' · board ' + x.board.map((c) => c[0] + SUIT_SYM[c[1]]).join(' ') : ''}</small></div>`).join('') : ''}
+        ${p ? `<div class="smallbtns"><button data-do="rename">Rename</button><button data-do="merge">Merge into…</button></div>` : ''}
+      </div>`;
+    $app.querySelector('[data-do=backlist]').addEventListener('click', () => { playerView = null; render(); });
+    $app.querySelectorAll('[data-pos]').forEach((el) => el.addEventListener('click', () => { playerView.pos = el.dataset.pos; render(); }));
+    if (p) {
+      const ta = $app.querySelector('#notes');
+      ta.addEventListener('change', () => { p.notes = ta.value; DB.put('players', p); toast('Notes saved'); });
+      $app.querySelector('[data-do=rename]').addEventListener('click', () => {
+        const v = prompt('New name', p.name);
+        if (v && v.trim()) { p.name = v.trim(); DB.put('players', p); render(); }
+      });
+      $app.querySelector('[data-do=merge]').addEventListener('click', () => mergePlayer(p));
+    }
+  }
+
+  // Merge a duplicate player into another: all their hands move over.
+  function mergePlayer(p) {
+    const others = Object.values(data.players).filter((o) => o.id !== p.id && !o.mergedInto).sort((a, b) => a.name.localeCompare(b.name));
+    menu(`Merge "${esc(p.name)}" into… (their hands move to that player)`, others.map((o) => [o.name, async () => {
+      if (!confirm(`Move all of ${p.name}'s hands to ${o.name}?`)) return;
+      const changed = [];
+      data.hands.forEach((h) => {
+        let hit = false;
+        Object.keys(h.players).forEach((s) => { if (h.players[s] === p.id) { h.players[s] = o.id; hit = true; } });
+        if (hit) changed.push(h);
+      });
+      await DB.putMany('hands', changed);
+      if (p.notes) o.notes = (o.notes ? o.notes + '\n' : '') + p.notes;
+      p.mergedInto = o.id;
+      await DB.putMany('players', [p, o]);
+      for (let k = 1; k <= table.numSeats; k++) if (seat(k).pid === p.id) seat(k).pid = o.id;
+      saveTable(); invalidateStats();
+      playerView = { id: o.id, pos: 'All' }; render();
+      toast('Merged');
+    }]));
+  }
+
+  // ---------- More: export, backup, history ----------
+  function renderMore() {
+    const recent = data.hands.slice(-30).reverse();
+    $app.innerHTML = `
+      <div class="pad">
+        <h3>Send to your PC</h3>
+        <button class="big wide" data-do="export">Export everything (backup + stats)</button>
+        <p class="muted small">Makes one file with every hand, every player and the opponent averages for the simulator. Save it to Google Drive or email it to yourself, then copy it into the BigOSim\\tracker\\data folder.</p>
+        <button class="wide" data-do="csv">Export player stats as a spreadsheet (CSV)</button>
+        <h3>Restore</h3>
+        <button class="wide" data-do="import">Load a backup file</button>
+        <input type="file" id="importfile" accept=".json,application/json" hidden>
+        <p class="muted small">Adds the hands and players from a backup. Hands already on this phone are not duplicated.</p>
+        <h3>Recent hands</h3>
+        ${recent.map((h) => handLine(h)).join('') || '<p class="muted">No hands saved yet.</p>'}
+        <p class="muted small">Big O Tracker ${APP_VERSION} · ${data.hands.length} hands · ${Object.keys(data.players).length} players · data is stored only on this phone</p>
+      </div>`;
+    $app.querySelector('[data-do=export]').addEventListener('click', exportAll);
+    $app.querySelector('[data-do=csv]').addEventListener('click', exportCsv);
+    const fi = $app.querySelector('#importfile');
+    $app.querySelector('[data-do=import]').addEventListener('click', () => fi.click());
+    fi.addEventListener('change', () => { if (fi.files[0]) importFile(fi.files[0]); });
+    $app.querySelectorAll('[data-hand]').forEach((el) => el.addEventListener('click', () => handDetail(el.dataset.hand)));
+  }
+
+  function handLine(h) {
+    const st = Engine.replay(h);
+    const live = st.order.filter((s) => !st.players[s].folded);
+    const d = new Date(h.date);
+    return `<button class="hrow" data-hand="${h.id}"><span>${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>
+      <span>${STREET_NAME[st.street]} · ${money(st.pot)} · ${st.result === 'showdown' ? live.length + ' at showdown' : 'won uncontested'}</span></button>`;
+  }
+
+  function handDetail(id) {
+    const h = data.hands.find((x) => x.id === id);
+    if (!h) return;
+    const st = Engine.replay(h);
+    const lines = [];
+    let street = -1;
+    st.events.forEach((e) => {
+      if (e.street !== street) { street = e.street; lines.push(`<div class="hstreet">${STREET_NAME[street]}${street > 0 && h.board.length ? ' ' + h.board.slice(0, street + 2).map((c) => c[0] + SUIT_SYM[c[1]]).join(' ') : ''}</div>`); }
+      lines.push(`<div>${e.pos} ${esc(pname(h.players[e.seat]))}: <span class="act a-${e.act}">${ACT_WORD[e.act]}</span></div>`);
+    });
+    Object.keys(h.shown || {}).forEach((s) => lines.push(`<div>${esc(pname(h.players[s]))} showed <span class="cards">${cardsHtml(h.shown[s])}</span></div>`));
+    $modal.innerHTML = `<div class="sheet tall"><div class="sheethead"><b>Hand ${new Date(h.date).toLocaleString()}</b></div>
+      <div class="hist">${lines.join('')}</div>
+      <div class="sheetbtns"><button data-m="del">Delete hand</button><button class="go" data-m="close">Close</button></div></div>`;
+    $modal.classList.add('open');
+    $modal.querySelector('[data-m=close]').addEventListener('click', closeModal);
+    $modal.querySelector('[data-m=del]').addEventListener('click', async () => {
+      if (!confirm('Delete this hand for good?')) return;
+      await DB.del('hands', id);
+      data.hands = data.hands.filter((x) => x.id !== id);
+      invalidateStats(); closeModal(); render();
+    });
+  }
+
+  function stamp() {
+    const d = new Date(); const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+  }
+
+  async function shareOrDownload(name, text, type) {
+    const blob = new Blob([text], { type });
+    const file = new File([blob], name, { type });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === 'AbortError') return; }
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  }
+
+  function exportAll() {
+    const opp = opponentsRecord();
+    const byPos = {};
+    Object.keys(opp.byPos).forEach((pos) => { byPos[pos] = Stats.profileSummary({ all: opp.byPos[pos] }); });
+    const out = {
+      app: 'bigo-tracker', format: 1, version: APP_VERSION, exported: new Date().toISOString(),
+      note: 'opponent_summary uses the same terms as config/profiles/typical_live.toml (fractions 0-1). hands[] is the full record.',
+      opponent_summary: { all: Stats.profileSummary(opp), by_position: byPos },
+      players: Object.values(data.players),
+      hands: data.hands,
+    };
+    shareOrDownload(`bigo-tracker-${stamp()}.json`, JSON.stringify(out, null, 1), 'application/json');
+  }
+
+  function exportCsv() {
+    const s = stats();
+    const header = ['player', 'position'];
+    const sample = Stats.rows(Stats.blank());
+    sample.forEach((r) => { header.push(r[0]); if (r[2] !== null) header.push(r[0] + ' (out of)'); });
+    const lines = [header];
+    const addRec = (name, rec) => {
+      [['All', rec.all]].concat(Object.keys(rec.byPos).map((k) => [k, rec.byPos[k]])).forEach(([pos, st]) => {
+        const row = [name, pos];
+        Stats.rows(st).forEach((r) => {
+          if (r[2] === null) row.push(r[1]);
+          else { row.push(r[2] ? (100 * r[1] / r[2]).toFixed(1) : ''); row.push(r[2]); }
+        });
+        lines.push(row);
+      });
+    };
+    addRec('ALL OPPONENTS', opponentsRecord());
+    Object.keys(s.byPlayer).forEach((id) => addRec(pname(id), s.byPlayer[id]));
+    const csv = lines.map((r) => r.map((v) => /[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : v).join(',')).join('\n');
+    shareOrDownload(`bigo-stats-${stamp()}.csv`, csv, 'text/csv');
+  }
+
+  async function importFile(file) {
+    let obj;
+    try { obj = JSON.parse(await file.text()); } catch (e) { toast('That file is not a backup'); return; }
+    if (!obj || obj.app !== 'bigo-tracker') { toast('That file is not a Big O Tracker backup'); return; }
+    const haveH = new Set(data.hands.map((h) => h.id));
+    const newHands = (obj.hands || []).filter((h) => !haveH.has(h.id));
+    const newPlayers = (obj.players || []).filter((p) => !data.players[p.id]);
+    await DB.putMany('players', newPlayers);
+    await DB.putMany('hands', newHands);
+    newPlayers.forEach((p) => { data.players[p.id] = p; });
+    data.hands = data.hands.concat(newHands).sort((a, b) => a.date - b.date);
+    invalidateStats();
+    toast(`Added ${newHands.length} hands and ${newPlayers.length} players`);
+    render();
+  }
+
+  // ---------- Offline support ----------
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+
+  start();
+})();
