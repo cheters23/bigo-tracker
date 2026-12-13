@@ -114,3 +114,18 @@ textarea { width: 100%; min-height: 60px; background: #071510; color: var(--text
 .vimg { flex: 1; overflow: auto; display: flex; align-items: center; justify-content: center; touch-action: pinch-zoom pan-x pan-y; }
 .vimg img { max-width: 100%; max-height: 100%; }
 #modal:has(.viewer) { align-items: stretch; background: #000; }
+
+/* hand check */
+.sdwrap { display: flex; gap: 6px; align-items: stretch; }
+.sdwrap .sdrow { flex: 1; }
+.muckbtn { margin: 4px 0; font-size: 13px; width: 76px; }
+.muckbtn.on { background: #5a4410; }
+.handcheck { margin-top: 14px; border-top: 1px solid var(--line); }
+table.hc { width: 100%; border-collapse: collapse; font-size: 14px; }
+table.hc th { text-align: right; color: var(--muted); font-weight: 500; padding: 4px; }
+table.hc th:first-child { text-align: left; }
+table.hc td { padding: 6px 4px; border-bottom: 1px solid var(--line); text-align: right; vertical-align: top; }
+table.hc td:first-child { text-align: left; }
+table.hc td small { display: block; color: var(--muted); }
+.pos { color: #6fdc9a; font-weight: 700; }
+.neg { color: #f08a8a; font-weight: 700; }

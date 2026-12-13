@@ -1,12 +1,14 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.1.0';
+  const APP_VERSION = '1.2.0';
   const ME_ID = 'me';
   const STAKES = {
-    '6/12': { sb: 2, bb: 6, small: 6, big: 12 },
-    '8/16': { sb: 3, bb: 8, small: 8, big: 16 },
-    '10/20': { sb: 5, bb: 10, small: 10, big: 20 },
+    // rakeFlop: taken once a flop is dealt. rakeRaised: taken when a preflop raise wins with no flop.
+    // No rake when the blinds chop or the big blind gets a walk.
+    '6/12': { sb: 2, bb: 6, small: 6, big: 12, rakeFlop: 6, rakeRaised: 1 },
+    '8/16': { sb: 3, bb: 8, small: 8, big: 16, rakeFlop: 6, rakeRaised: 1 },
+    '10/20': { sb: 5, bb: 10, small: 10, big: 20, rakeFlop: 6, rakeRaised: 1 },
   };
   const RANKS = ['A', 'K', 'Q', 'J', 'T', '9', '8', '7', '6', '5', '4', '3', '2'];
   const SUITS = ['s', 'h', 'd', 'c'];
@@ -24,6 +26,7 @@
   let statsCache = null;
   let playerView = null; // { id, pos }
 
+  if (table.rakeFlop == null) { table.rakeFlop = 6; table.rakeRaised = 1; }
   function saveTable() { DB.saveLocal('bigo.table', table); }
   function saveCurrent() { DB.saveLocal('bigo.current', current); }
   function seat(n) { return table.seats[n] || (table.seats[n] = { pid: null, out: false }); }
@@ -88,7 +91,7 @@
     current = {
       id: uid('h'), date: Date.now(), stakes: table.stakes,
       numSeats: table.numSeats, button: table.button, dealt, players,
-      sb: table.sb, bb: table.bb, small: table.small, big: table.big, cap: table.cap,
+      sb: table.sb, bb: table.bb, small: table.small, big: table.big, cap: table.cap, rakeFlop: table.rakeFlop, rakeRaised: table.rakeRaised,
       actions: [], board: [], shown: {}, photos: [], phase: 'play',
     };
     saveCurrent();
@@ -131,7 +134,7 @@
     dealt.forEach((s) => { players[s] = seat(s).pid; });
     Object.assign(current, {
       stakes: table.stakes, numSeats: table.numSeats, button: table.button, dealt, players,
-      sb: table.sb, bb: table.bb, small: table.small, big: table.big, cap: table.cap, date: Date.now(),
+      sb: table.sb, bb: table.bb, small: table.small, big: table.big, cap: table.cap, rakeFlop: table.rakeFlop, rakeRaised: table.rakeRaised, date: Date.now(),
     });
     saveCurrent();
   }
@@ -277,11 +280,14 @@
     const winnerNote = st.result === 'uncontested'
       ? `${esc(pname(current.players[live[0]]))} wins ${money(st.pot)} uncontested.`
       : `Showdown · pot ${money(st.pot)} · ${live.length} players`;
-    const shownRow = (s, label) => `
+    const mucked = current.mucked || (current.mucked = {});
+    const shownRow = (s, label) => `<div class="sdwrap">
       <button class="sdrow" data-cards="${s}">
         <span class="nm">${esc(pname(current.players[s]))} <small>${st.pos[s]}${label ? ' · ' + label : ''}</small></span>
-        <span class="cards">${current.shown[s] && current.shown[s].length ? cardsHtml(current.shown[s], 5) : '<span class="muted">tap to enter cards</span>'}</span>
-      </button>`;
+        <span class="cards">${mucked[s] ? '<span class="muted">mucked</span>' : current.shown[s] && current.shown[s].length ? cardsHtml(current.shown[s], 5) : '<span class="muted">tap to enter cards</span>'}</span>
+      </button>
+      ${!label && st.result === 'showdown' ? `<button class="muckbtn ${mucked[s] ? 'on' : ''}" data-muck="${s}">${mucked[s] ? 'Mucked' : 'Muck?'}</button>` : ''}
+    </div>`;
     const others = st.order.filter((s) => st.players[s].folded && current.shown[s] && current.shown[s].length);
     $app.innerHTML = `
       <div class="pad">
@@ -293,11 +299,17 @@
         ${(st.result === 'showdown' ? live : []).map((s) => shownRow(s, '')).join('')}
         ${others.map((s) => shownRow(s, 'folded')).join('')}
         <button class="link" data-do="othershow">+ Someone else showed their cards</button>
+        ${handCheckHtml(current, st)}
         <div class="endbtns">
           <button class="big wide go" data-do="save">Save hand &amp; next</button>
           <button data-do="back">↶ Back (undo last action)</button>
         </div>
       </div>`;
+    $app.querySelectorAll('[data-muck]').forEach((el) => el.addEventListener('click', () => {
+      const s = +el.dataset.muck;
+      if (mucked[s]) delete mucked[s]; else mucked[s] = true;
+      saveCurrent(); renderHand();
+    }));
     $app.querySelectorAll('[data-cards]').forEach((el) => el.addEventListener('click', () => {
       const s = +el.dataset.cards;
       pickCards(cardsTitle(current.players[s]), current.shown[s] || [], 5, 5, usedCards(['shown', s]), (cards) => {
@@ -319,6 +331,41 @@
     });
     $app.querySelector('[data-do=save]').addEventListener('click', saveHand);
     $app.querySelector('[data-do=back]').addEventListener('click', undo);
+  }
+
+  // Who wins high and low, and each player's result after rake.
+  function handCheckHtml(h, st) {
+    const r = HandEval.settle(h, st);
+    const nm = (s) => esc(pname(h.players[s]));
+    let head;
+    if (r.status === 'needs') {
+      const miss = r.missing.map((m) => (m === 'board' ? 'the full board' : nm(m) + "'s cards (or tap Muck?)")).join(', ');
+      head = `<p class="warn">To check this hand, add ${miss}.</p>`;
+    } else if (r.uncontested) {
+      head = `<p><b>${nm(r.scoop)}</b> wins uncontested.</p>`;
+    } else if (r.hiWinners.length === 1 && !r.players[r.hiWinners[0]].hi) {
+      head = `<p><b>${nm(r.hiWinners[0])}</b> wins; everyone else mucked.</p>`;
+    } else if (r.scoop) {
+      const p = r.players[r.scoop];
+      head = `<p><b>${nm(r.scoop)}</b> ${r.noLow ? 'wins the whole pot (no low)' : 'scoops'}: ${esc(p.hiText)}${p.loText && !r.noLow ? ' and ' + esc(p.loText) + ' low' : ''}.</p>`;
+    } else {
+      const hiP = r.players[r.hiWinners[0]];
+      head = `<p>High: <b>${r.hiWinners.map(nm).join(' & ')}</b> (${esc(hiP.hiText)})${r.hiWinners.length > 1 ? ', split' : ''}<br>
+        Low: ${r.noLow ? '<b>no low</b>, high takes the whole pot' : `<b>${r.loWinners.map(nm).join(' & ')}</b> (${esc(r.players[r.loWinners[0]].loText)})${r.loWinners.length > 1 ? ', split' : ''}`}</p>`;
+    }
+    const done = r.status === 'complete';
+    const sign = (x) => (x > 0 ? '+' : x < 0 ? '−' : '') + '$' + Math.abs(x);
+    const rows = st.order.map((s) => {
+      const p = r.players[s];
+      const hands = p.hi ? `<small>${esc(p.hiText)}${p.loText ? ' · low ' + esc(p.loText) : ' · no low'}</small>`
+        : (p.folded ? '<small>folded</small>' : (h.mucked && h.mucked[s] ? '<small>mucked</small>' : ''));
+      return `<tr><td>${nm(s)} <small class="muted">${st.pos[s]}</small>${hands}</td><td>$${p.invested}</td>
+        <td>${done ? '$' + p.won : '?'}</td>
+        <td class="${done ? (p.net > 0 ? 'pos' : p.net < 0 ? 'neg' : '') : ''}">${done ? sign(p.net) : '?'}</td></tr>`;
+    }).join('');
+    return `<div class="handcheck"><h3>Hand check</h3>${head}
+      <table class="hc"><tr><th>Player</th><th>Put in</th><th>Won</th><th>Net</th></tr>${rows}</table>
+      <p class="muted small">Pot $${r.pot} − rake $${r.rake} = $${r.potAfterRake} to the winners. Split pots: an odd dollar goes to the high half, and tied players get odd dollars starting left of the button.</p></div>`;
   }
 
   function usedCards(except) {
@@ -524,6 +571,7 @@
         <h3>Stakes</h3>
         <div class="chips">${stakeBtns}</div>
         <p class="muted small">Blinds $${table.sb} / $${table.bb}, bets $${table.small} / $${table.big}. <button class="link" data-do="custom">Change</button></p>
+        <p class="muted small">Rake $${table.rakeFlop} once a flop is dealt, $${table.rakeRaised} if a preflop raise wins with no flop, none on a walk or chop. <button class="link" data-do="rake">Change</button></p>
         <h3>Seats <small class="muted">tap a name to change it · D = dealer button</small></h3>
         ${rows.join('')}
         <div class="chips">
@@ -540,7 +588,8 @@
     $app.querySelectorAll('[data-out]').forEach((el) => el.addEventListener('click', () => { const x = seat(+el.dataset.out); x.out = !x.out; saveTable(); renderTable(); }));
     $app.querySelectorAll('[data-pick]').forEach((el) => el.addEventListener('click', () => pickPlayer(+el.dataset.pick)));
     $app.querySelectorAll('[data-stakes]').forEach((el) => el.addEventListener('click', () => {
-      table.stakes = el.dataset.stakes; Object.assign(table, STAKES[table.stakes]); saveTable(); renderTable();
+      const keepRake = { rakeFlop: table.rakeFlop, rakeRaised: table.rakeRaised };
+      table.stakes = el.dataset.stakes; Object.assign(table, STAKES[table.stakes], keepRake); saveTable(); renderTable();
     }));
     $app.querySelectorAll('[data-num]').forEach((el) => el.addEventListener('click', () => {
       table.numSeats = +el.dataset.num;
@@ -549,6 +598,14 @@
     }));
     $app.querySelectorAll('[data-cap]').forEach((el) => el.addEventListener('click', () => { table.cap = +el.dataset.cap; saveTable(); renderTable(); }));
     $app.querySelector('[data-do=custom]').addEventListener('click', customStakes);
+    $app.querySelector('[data-do=rake]').addEventListener('click', () => {
+      const v = prompt('Rake in dollars: when a flop is dealt, and when a preflop raise wins with no flop', `${table.rakeFlop} ${table.rakeRaised}`);
+      if (!v) return;
+      const n = v.trim().split(/[\s,\/]+/).map(Number);
+      if (n.length !== 2 || n.some((x) => !(x >= 0))) { toast('Enter 2 numbers, like 6 1'); return; }
+      [table.rakeFlop, table.rakeRaised] = n;
+      saveTable(); renderTable();
+    });
     $app.querySelector('[data-do=tohand]').addEventListener('click', () => { tab = 'hand'; render(); });
   }
 
@@ -776,6 +833,7 @@
       lines.push(`<div>${e.pos} ${esc(pname(h.players[e.seat]))}: <span class="act a-${e.act}">${ACT_WORD[e.act]}</span></div>`);
     });
     Object.keys(h.shown || {}).forEach((s) => lines.push(`<div>${esc(pname(h.players[s]))} showed <span class="cards">${cardsHtml(h.shown[s])}</span></div>`));
+    lines.push(handCheckHtml(h, st));
     $modal.innerHTML = `<div class="sheet tall"><div class="sheethead"><b>Hand ${new Date(h.date).toLocaleString()}</b></div>
       <div class="hist">${lines.join('')}</div>
       ${(h.photos || []).length ? `<button class="wide" data-m="photos">📷 See ${h.photos.length} photo${h.photos.length > 1 ? 's' : ''}</button>` : ''}
