@@ -129,3 +129,5 @@ table.hc td:first-child { text-align: left; }
 table.hc td small { display: block; color: var(--muted); }
 .pos { color: #6fdc9a; font-weight: 700; }
 .neg { color: #f08a8a; font-weight: 700; }
+
+.danger { background: #5c1f1f; border-color: #8a2e2e; margin-top: 14px; }

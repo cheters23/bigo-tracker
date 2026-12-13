@@ -89,7 +89,7 @@
       if (st.error) continue;
       for (const seat of st.order) {
         const pid = h.players[seat];
-        if (!pid) continue;
+        if (!pid || pid === '__deleted') continue;
         const ss = seatStats(st, seat, h);
         const pos = st.pos[seat];
         const rec = byPlayer[pid] || (byPlayer[pid] = { all: blank(), byPos: {} });

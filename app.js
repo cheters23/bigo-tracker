@@ -1,8 +1,9 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.2.1';
+  const APP_VERSION = '1.2.2';
   const ME_ID = 'me';
+  const DELETED_ID = '__deleted'; // seat of a player who was deleted: the hand is kept, their stats are not
   const STAKES = {
     // rakeFlop: taken once a flop is dealt. rakeRaised: taken when a preflop raise wins with no flop.
     // No rake when the blinds chop or the big blind gets a walk.
@@ -33,7 +34,7 @@
   function uid(prefix) { return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
   function cardsTitle(pid) { return pid === ME_ID ? 'Your cards' : pname(pid) + "'s cards"; }
-  function pname(pid) { if (!pid) return 'Empty'; if (pid === ME_ID) return 'Me'; return (data.players[pid] && data.players[pid].name) || '?'; }
+  function pname(pid) { if (!pid) return 'Empty'; if (pid === ME_ID) return 'Me'; if (pid === DELETED_ID) return 'Deleted player'; return (data.players[pid] && data.players[pid].name) || '?'; }
   function money(x) { return '$' + (Math.round(x * 100) / 100); }
   function cardHtml(c) { return c ? `<span class="card s-${c[1]}">${c[0] === 'T' ? '10' : c[0]}${SUIT_SYM[c[1]]}</span>` : '<span class="card empty">?</span>'; }
   function cardsHtml(list, n) { const out = []; for (let i = 0; i < (n || list.length); i++) out.push(cardHtml(list[i])); return out.join(''); }
@@ -732,7 +733,8 @@
         <div class="chips">${posList.map((x) => `<button class="chip ${playerView.pos === x ? 'on' : ''}" data-pos="${x}">${x}</button>`).join('')}</div>
         <table class="stats">${Stats.rows(cur).map((r) => `<tr><td>${r[0]}${r[3] ? `<small>${r[3]}</small>` : ''}</td><td>${fmtPct(r[1], r[2])}</td></tr>`).join('')}</table>
         ${shown.length ? `<h3>Hands shown (${shown.length})</h3>` + shown.slice(0, 50).map((x) => `<div class="shown"><span class="cards">${cardsHtml(x.cards)}</span><small>${x.pos} · ${new Date(x.date).toLocaleDateString()}${x.board.length ? ' · board ' + x.board.map((c) => c[0] + SUIT_SYM[c[1]]).join(' ') : ''}</small></div>`).join('') : ''}
-        ${p ? `<div class="smallbtns"><button data-do="rename">Rename</button><button data-do="merge">Merge into…</button></div>` : ''}
+        ${p ? `<div class="smallbtns"><button data-do="rename">Rename</button><button data-do="merge">Merge into…</button></div>
+          <button class="wide danger" data-do="delete">Delete this player</button>` : ''}
       </div>`;
     $app.querySelector('[data-do=backlist]').addEventListener('click', () => { playerView = null; render(); });
     $app.querySelectorAll('[data-pos]').forEach((el) => el.addEventListener('click', () => { playerView.pos = el.dataset.pos; render(); }));
@@ -744,7 +746,35 @@
         if (v && v.trim()) { p.name = v.trim(); DB.put('players', p); render(); }
       });
       $app.querySelector('[data-do=merge]').addEventListener('click', () => mergePlayer(p));
+      $app.querySelector('[data-do=delete]').addEventListener('click', () => deletePlayer(p));
     }
+  }
+
+  // Delete a player: their profile, notes and stats go away. Hands they played stay (so the other
+  // players' stats and the pots stay right), with their seat shown as "Deleted player".
+  async function deletePlayer(p) {
+    const n = data.hands.filter((h) => Object.values(h.players).includes(p.id)).length;
+    if (!confirm(`Delete ${p.name}? Their notes and stats will be gone for good. The ${n} hand${n === 1 ? '' : 's'} they played stay, with their seat shown as "Deleted player".`)) return;
+    const changed = [];
+    data.hands.forEach((h) => {
+      let hit = false;
+      Object.keys(h.players).forEach((s) => { if (h.players[s] === p.id) { h.players[s] = DELETED_ID; hit = true; } });
+      if (hit) changed.push(h);
+    });
+    try {
+      await DB.putMany('hands', changed);
+      await DB.del('players', p.id);
+    } catch (e) { toast('Could not delete: ' + e.message); return; }
+    // Players merged into this one earlier point at it; drop those leftovers too.
+    const leftovers = Object.values(data.players).filter((o) => o.mergedInto === p.id);
+    if (leftovers.length) await DB.delMany('players', leftovers.map((o) => o.id));
+    leftovers.forEach((o) => { delete data.players[o.id]; });
+    delete data.players[p.id];
+    for (let k = 1; k <= table.numSeats; k++) if (seat(k).pid === p.id) seat(k).pid = null;
+    if (current) Object.keys(current.players).forEach((s) => { if (current.players[s] === p.id) current.players[s] = DELETED_ID; });
+    saveTable(); saveCurrent(); invalidateStats();
+    playerView = null; render();
+    toast(`${p.name} deleted`);
   }
 
   // Merge a duplicate player into another: all their hands move over.
