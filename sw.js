@@ -1,5 +1,5 @@
 // Big O Tracker offline support: keep the app files on the phone so it works with no signal.
-const CACHE = 'bigo-tracker-v5';
+const CACHE = 'bigo-tracker-v6';
 const FILES = ['./', 'index.html', 'style.css', 'engine.js', 'stats.js', 'handeval.js', 'db.js', 'app.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png'];
 self.addEventListener('install', (e) => {
@@ -13,7 +13,9 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
   e.respondWith(
-    fetch(e.request).then((res) => {
+    // no-cache: always ask GitHub whether the file changed, instead of using the browser's
+    // 10-minute copy, so an update shows up the first time the app is reopened.
+    fetch(e.request.url, { cache: 'no-cache' }).then((res) => {
       const copy = res.clone();
       if (res.ok) caches.open(CACHE).then((c) => c.put(e.request, copy));
       return res;
