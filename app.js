@@ -1,7 +1,7 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.2.2';
+  const APP_VERSION = '1.3.0';
   const ME_ID = 'me';
   const DELETED_ID = '__deleted'; // seat of a player who was deleted: the hand is kept, their stats are not
   const STAKES = {
@@ -28,6 +28,27 @@
   let playerView = null; // { id, pos }
 
   if (table.rakeFlop == null) { table.rakeFlop = 6; table.rakeRaised = 1; }
+
+  // Card rooms. When 9 players are seated and nobody is sitting out by choice, one seat sits out
+  // each hand so 8 are dealt in. Which seat depends on the room.
+  const SITOUT = {
+    none: 'Nobody sits out',
+    before_button: 'Seat right before the button',
+    small_blind: 'Seat right after the button (where the small blind would be)',
+    after_bb: 'Seat right after the big blind',
+  };
+  if (!table.rooms) {
+    table.rooms = [
+      { id: 'capitol', name: 'Capitol', sitOut: 'before_button', rakeFlop: 6, rakeRaised: 1 },
+      { id: 'stones', name: 'Stones', sitOut: 'small_blind', rakeFlop: 6, rakeRaised: 1 },
+    ];
+    table.room = null;
+  }
+  function room() { return table.rooms.find((r) => r.id === table.room) || null; }
+
+  let session = DB.loadLocal('bigo.session', null); // session in progress (survives the app closing)
+  let pastSessions = DB.loadLocal('bigo.sessions', []);
+  function saveSession() { DB.saveLocal('bigo.session', session); DB.saveLocal('bigo.sessions', pastSessions); }
   function saveTable() { DB.saveLocal('bigo.table', table); }
   function saveCurrent() { DB.saveLocal('bigo.current', current); }
   function seat(n) { return table.seats[n] || (table.seats[n] = { pid: null, out: false }); }
@@ -88,22 +109,45 @@
   }
 
   // ---------- Hand screen ----------
-  function dealtSeats() {
+  function seatedIn() {
     const out = [];
     for (let s = 1; s <= table.numSeats; s++) { const x = seat(s); if (x.pid && !x.out) out.push(s); }
     return out;
   }
 
+  // The seat that sits out this hand under the room's rule, or 0.
+  // Only when 9 or more are seated and nobody is already sitting out by choice.
+  function autoSitOut() {
+    const r = room();
+    if (!r || r.sitOut === 'none') return 0;
+    const seated = seatedIn();
+    if (seated.length < 9) return 0;
+    for (let s = 1; s <= table.numSeats; s++) { const x = seat(s); if (x.pid && x.out) return 0; }
+    const btn = seated.includes(table.button) ? table.button : nextOccupied(table.button);
+    const i = seated.indexOf(btn), n = seated.length;
+    const at = (k) => seated[((i + k) % n + n) % n];
+    if (r.sitOut === 'before_button') return at(-1);
+    if (r.sitOut === 'small_blind') return at(1);
+    if (r.sitOut === 'after_bb') return at(3);
+    return 0;
+  }
+
+  function dealtSeats() {
+    const off = autoSitOut();
+    return seatedIn().filter((s) => s !== off);
+  }
+
   function newHand() {
     const dealt = dealtSeats();
     if (dealt.length < 2) { tab = 'table'; render(); toast('Seat at least 2 players first'); return; }
-    if (!dealt.includes(table.button)) table.button = nextOccupied(table.button);
+    if (!seatedIn().includes(table.button)) table.button = nextOccupied(table.button);
     const players = {};
     dealt.forEach((s) => { players[s] = seat(s).pid; });
     current = {
       id: uid('h'), date: Date.now(), stakes: table.stakes,
       numSeats: table.numSeats, button: table.button, dealt, players,
       sb: table.sb, bb: table.bb, small: table.small, big: table.big, cap: table.cap, rakeFlop: table.rakeFlop, rakeRaised: table.rakeRaised,
+      sitOut: autoSitOut() || null, room: room() ? room().name : null, sessionId: session ? session.id : null,
       actions: [], board: [], shown: {}, photos: [], phase: 'play',
     };
     saveCurrent();
@@ -141,10 +185,11 @@
     if (!current || current.actions.length || current.phase !== 'play') return;
     const dealt = dealtSeats();
     if (dealt.length < 2) return;
-    if (!dealt.includes(table.button)) table.button = nextOccupied(table.button);
+    if (!seatedIn().includes(table.button)) table.button = nextOccupied(table.button);
     const players = {};
     dealt.forEach((s) => { players[s] = seat(s).pid; });
     Object.assign(current, {
+      sitOut: autoSitOut() || null, room: room() ? room().name : null, sessionId: session ? session.id : null,
       stakes: table.stakes, numSeats: table.numSeats, button: table.button, dealt, players,
       sb: table.sb, bb: table.bb, small: table.small, big: table.big, cap: table.cap, rakeFlop: table.rakeFlop, rakeRaised: table.rakeRaised, date: Date.now(),
     });
@@ -189,7 +234,7 @@
         <div>Pot <b>${money(st.pot)}</b> <small>(${potBB.toFixed(1)} big bets)</small></div>
       </div>
       ${cardBar(st)}
-      <div class="seats">${rows}</div>
+      <div class="seats">${rows}${current.sitOut ? `<div class="sitoutrow">${esc(pname(seat(current.sitOut).pid))} · seat ${current.sitOut} · sitting out this hand (${esc(current.room || '')} rule)</div>` : ''}</div>
       <div class="actionbar">
         <div class="who">${toAct ? esc(pname(current.players[toAct])) + ' · ' + st.pos[toAct] + (st.owed > 0 ? ' · to call ' + money(st.owed) : '') : ''}</div>
         <div class="bigbtns">
@@ -249,18 +294,131 @@
   }
 
   function renderNoHand() {
+    const r = room();
+    if (!session) {
+      $app.innerHTML = `
+        <div class="pad center">
+          <h2>Start a session</h2>
+          <p>${r ? esc(r.name) : 'No card room picked'} · $${esc(table.stakes)} · rake $${table.rakeFlop}</p>
+          <button class="big wide go" data-do="startsess">Start session</button>
+          <p class="muted small">Room, stakes, rake and players are on the Table tab. A session keeps going if the app closes, until you end it.</p>
+          <button class="link" data-do="totable">Change room, stakes or players</button>
+        </div>`;
+      $app.querySelector('[data-do=startsess]').addEventListener('click', startSession);
+      $app.querySelector('[data-do=totable]').addEventListener('click', () => { tab = 'table'; render(); });
+      return;
+    }
     const dealt = dealtSeats();
-    const last = data.hands[data.hands.length - 1];
-    const today = data.hands.filter((h) => new Date(h.date).toDateString() === new Date().toDateString()).length;
+    const off = autoSitOut();
+    const sum = sessionSummary(session.id);
+    const lastAt = sum.lastHand || session.start;
+    const stale = Date.now() - lastAt > 10 * 3600e3;
     $app.innerHTML = `
       <div class="pad center">
+        ${sessionBar(sum)}
+        ${tableStatsHtml(session.id)}
+        ${stale ? `<p class="warn">This session started ${new Date(session.start).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}. Still the same session? If not, end it.</p>` : ''}
         <h2>Ready for the next hand</h2>
-        <p>${dealt.length} players dealt in · ${esc(table.stakes)} · button on seat ${table.button} (${esc(pname(seat(table.button).pid))})</p>
+        <p>${dealt.length} players dealt in · button on seat ${table.button} (${esc(pname(seat(table.button).pid))})</p>
+        ${off ? `<p class="small">${esc(pname(seat(off).pid))} (seat ${off}) sits out this hand.</p>` : ''}
         <button class="big wide go" data-do="deal">Deal next hand</button>
-        <p class="muted">${today} hands tracked today · ${data.hands.length} total${last ? '' : ''}</p>
         <p class="muted small">Player changed seats or left? Fix it on the Table tab first.</p>
+        <button class="wide" data-do="endsess">End session</button>
       </div>`;
     $app.querySelector('[data-do=deal]').addEventListener('click', newHand);
+    $app.querySelector('[data-do=endsess]').addEventListener('click', endSession);
+  }
+
+  // ---------- Sessions ----------
+  function startSession() {
+    if (seatedIn().length < 2) { tab = 'table'; render(); toast('Seat at least 2 players first'); return; }
+    const r = room();
+    session = { id: uid('s'), start: Date.now(), room: r ? r.name : null, stakes: table.stakes };
+    saveSession();
+    newHand();
+  }
+
+  // Your result for a session's hands. Hands where you went to showdown without the cards
+  // needed to settle them are counted as unknown.
+  function sessionSummary(id) {
+    const hands = data.hands.filter((h) => h.sessionId === id);
+    let net = 0, unknown = 0, played = 0;
+    hands.forEach((h) => {
+      const hs = Object.keys(h.players).find((k) => h.players[k] === ME_ID);
+      if (!hs) return;
+      played++;
+      const st = Engine.replay(h);
+      const r = HandEval.settle(h, st);
+      if (r.status === 'complete') net += r.players[hs].net;
+      else if (st.players[hs].folded) net -= st.players[hs].invested;
+      else unknown++;
+    });
+    return { hands: hands.length, played, net, unknown, lastHand: hands.length ? hands[hands.length - 1].date : 0 };
+  }
+  // Table-wide numbers for this session (opponents only for VPIP and raise %).
+  function tableStatsHtml(id) {
+    const hands = data.hands.filter((h) => h.sessionId === id);
+    if (!hands.length) return '';
+    const s = Stats.compute(hands);
+    const opp = Stats.combine(Object.keys(s.byPlayer).filter((k) => k !== ME_ID).map((k) => s.byPlayer[k])).all;
+    let flop = 0, river = 0, sd = 0, sdHands = 0, raised = 0, dealt = 0;
+    hands.forEach((h) => {
+      const st = Engine.replay(h);
+      dealt += st.order.length;
+      flop += st.streetStart[1] ? st.streetStart[1].length : 0;
+      river += st.streetStart[3] ? st.streetStart[3].length : 0;
+      if (st.result === 'showdown') { sdHands++; sd += st.order.filter((x) => !st.players[x].folded).length; }
+      if (st.events.some((e) => e.street === 0 && e.act === 'R')) raised++;
+    });
+    const n = hands.length;
+    const pc = (a, b) => (b ? Math.round((100 * a) / b) + '%' : '–');
+    const av = (x) => (x / n).toFixed(1);
+    return `<div class="tstats">
+      <div><b>${pc(opp.vpip, opp.hands)}</b><small>VPIP</small></div>
+      <div><b>${pc(opp.pfr, opp.hands)}</b><small>Preflop raise</small></div>
+      <div><b>${pc(raised, n)}</b><small>Pots raised</small></div>
+      <div><b>${(dealt / n).toFixed(1)}</b><small>Dealt in</small></div>
+      <div><b>${av(flop)}</b><small>See flop</small></div>
+      <div><b>${av(river)}</b><small>See river</small></div>
+      <div><b>${sdHands ? (sd / sdHands).toFixed(1) : '–'}</b><small>At showdown</small></div>
+      <div><b>${pc(sdHands, n)}</b><small>Hands to showdown</small></div>
+    </div><p class="muted small">This session, ${n} hands. VPIP and raise % are for opponents. Players per hand are averages.</p>`;
+  }
+
+  function signed(x) { return (x > 0 ? '+' : x < 0 ? '−' : '') + '$' + Math.abs(x); }
+  function sessionBar(sum) {
+    const t = new Date(session.start).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return `<div class="sessbar"><b>${esc(session.room || 'Session')}</b> · $${esc(session.stakes)} · since ${t}<br>
+      ${sum.hands} hands · you <span class="${sum.net > 0 ? 'pos' : sum.net < 0 ? 'neg' : ''}">${signed(sum.net)}</span>${sum.unknown ? ` <small class="muted">(+${sum.unknown} hand${sum.unknown > 1 ? 's' : ''} missing cards)</small>` : ''}</div>`;
+  }
+  function showSessionStats() {
+    $modal.innerHTML = `<div class="sheet"><div class="sheethead"><b>This session</b></div>
+      ${sessionBar(sessionSummary(session.id))}${tableStatsHtml(session.id) || '<p class="muted">No hands saved yet.</p>'}
+      <div class="sheetbtns"><button class="go" data-m="ok">Back to the hand</button></div></div>`;
+    $modal.classList.add('open');
+    $modal.querySelector('[data-m=ok]').addEventListener('click', closeModal);
+  }
+
+  function endSession() {
+    if (!session) return;
+    if (current && current.actions.length) { toast('Finish or discard the hand in progress first'); return; }
+    if (!confirm('End this session?')) return;
+    if (current) { current = null; saveCurrent(); }
+    const sum = sessionSummary(session.id);
+    const done = Object.assign({}, session, { end: Date.now(), hands: sum.hands, net: sum.net, unknown: sum.unknown });
+    pastSessions.push(done);
+    session = null; saveSession();
+    showSessionSummary(done);
+    render();
+  }
+  function hoursText(a, b) { const m = Math.round((b - a) / 60000); return `${Math.floor(m / 60)}h ${m % 60}m`; }
+  function showSessionSummary(x) {
+    $modal.innerHTML = `<div class="sheet"><div class="sheethead"><b>Session over</b></div>
+      <p>${esc(x.room || '')} · $${esc(x.stakes)} · ${hoursText(x.start, x.end)}</p>
+      <p>${x.hands} hands tracked. Your result: <b class="${x.net > 0 ? 'pos' : x.net < 0 ? 'neg' : ''}">${signed(x.net)}</b>${x.unknown ? ` (not counting ${x.unknown} hand${x.unknown > 1 ? 's' : ''} missing showdown cards)` : ''}.</p>
+      <div class="sheetbtns"><button class="go" data-m="ok">OK</button></div></div>`;
+    $modal.classList.add('open');
+    $modal.querySelector('[data-m=ok]').addEventListener('click', closeModal);
   }
 
   function seatMenu(s, st) {
@@ -283,6 +441,7 @@
         current = null; saveCurrent(); render();
       }],
       ['Start over (clear all actions)', () => { current.actions = []; current.phase = 'play'; saveCurrent(); render(); }],
+      ...(session ? [['Session stats', showSessionStats], ['End session', endSession]] : []),
     ]);
   }
 
@@ -316,6 +475,7 @@
           <button class="big wide go" data-do="save">Save hand &amp; next</button>
           <button data-do="back">↶ Back (undo last action)</button>
         </div>
+        ${session ? `<h3>This session</h3>${sessionBar(sessionSummary(session.id))}${tableStatsHtml(session.id)}` : ''}
       </div>`;
     $app.querySelectorAll('[data-muck]').forEach((el) => el.addEventListener('click', () => {
       const s = +el.dataset.muck;
@@ -568,18 +728,24 @@
   // ---------- Table setup ----------
   function renderTable() {
     const rows = [];
+    const autoOff = autoSitOut();
+    const r = room();
     for (let s = 1; s <= table.numSeats; s++) {
       const x = seat(s);
       rows.push(`<div class="trow ${x.pid ? '' : 'empty'}">
         <button class="dbtn ${table.button === s ? 'on' : ''}" data-btn="${s}" title="Dealer button">D</button>
         <button class="tname" data-pick="${s}"><small>Seat ${s}</small>${esc(pname(x.pid))}${x.pid === ME_ID ? ' <span class="tag">you</span>' : ''}</button>
-        ${x.pid ? `<button class="outbtn ${x.out ? 'on' : ''}" data-out="${s}">${x.out ? 'Sitting out' : 'In'}</button>` : '<span class="outbtn ghost"></span>'}
+        ${x.pid ? `<button class="outbtn ${x.out ? 'on' : ''} ${!x.out && s === autoOff ? 'auto' : ''}" data-out="${s}">${x.out ? 'Sitting out' : s === autoOff ? 'Sits out next hand' : 'In'}</button>` : '<span class="outbtn ghost"></span>'}
       </div>`);
     }
     const stakeBtns = Object.keys(STAKES).map((k) => `<button class="chip ${table.stakes === k ? 'on' : ''}" data-stakes="${k}">$${k}</button>`).join('');
     $app.innerHTML = `
       <div class="pad">
         ${current && current.actions.length ? '<p class="warn">A hand is in progress. Changes here apply from the next hand.</p>' : ''}
+        <h3>Card room</h3>
+        <div class="chips">${table.rooms.map((x) => `<button class="chip ${table.room === x.id ? 'on' : ''}" data-room="${x.id}">${esc(x.name)}</button>`).join('')}
+          <button class="chip ${!table.room ? 'on' : ''}" data-room="">Other</button><button class="chip" data-do="addroom">+ Room</button></div>
+        <p class="muted small">${r ? `With 9 seated: ${esc(SITOUT[r.sitOut]).toLowerCase()} sits out each hand. <button class="link" data-do="roomrule">Change</button>` : 'Nobody sits out automatically.'}</p>
         <h3>Stakes</h3>
         <div class="chips">${stakeBtns}</div>
         <p class="muted small">Blinds $${table.sb} / $${table.bb}, bets $${table.small} / $${table.big}. <button class="link" data-do="custom">Change</button></p>
@@ -610,15 +776,38 @@
     }));
     $app.querySelectorAll('[data-cap]').forEach((el) => el.addEventListener('click', () => { table.cap = +el.dataset.cap; saveTable(); renderTable(); }));
     $app.querySelector('[data-do=custom]').addEventListener('click', customStakes);
+    $app.querySelectorAll('[data-room]').forEach((el) => el.addEventListener('click', () => {
+      table.room = el.dataset.room || null;
+      const rr = room();
+      if (rr) { table.rakeFlop = rr.rakeFlop; table.rakeRaised = rr.rakeRaised; }
+      saveTable(); renderTable();
+    }));
+    $app.querySelector('[data-do=addroom]').addEventListener('click', () => {
+      const name = prompt('Card room name');
+      if (!name || !name.trim()) return;
+      const nr = { id: uid('r'), name: name.trim(), sitOut: 'none', rakeFlop: table.rakeFlop, rakeRaised: table.rakeRaised };
+      table.rooms.push(nr); table.room = nr.id; saveTable(); renderTable();
+      pickSitOutRule(nr);
+    });
+    const rrb = $app.querySelector('[data-do=roomrule]');
+    if (rrb) rrb.addEventListener('click', () => pickSitOutRule(room()));
     $app.querySelector('[data-do=rake]').addEventListener('click', () => {
       const v = prompt('Rake in dollars: when a flop is dealt, and when a preflop raise wins with no flop', `${table.rakeFlop} ${table.rakeRaised}`);
       if (!v) return;
       const n = v.trim().split(/[\s,\/]+/).map(Number);
       if (n.length !== 2 || n.some((x) => !(x >= 0))) { toast('Enter 2 numbers, like 6 1'); return; }
       [table.rakeFlop, table.rakeRaised] = n;
+      const rr = room();
+      if (rr) { rr.rakeFlop = table.rakeFlop; rr.rakeRaised = table.rakeRaised; }
       saveTable(); renderTable();
     });
     $app.querySelector('[data-do=tohand]').addEventListener('click', () => { tab = 'hand'; render(); });
+  }
+
+  function pickSitOutRule(r) {
+    menu(`${esc(r.name)}: with 9 seated, who sits out each hand?`, Object.keys(SITOUT).map((k) => [
+      (r.sitOut === k ? '✓ ' : '') + SITOUT[k], () => { r.sitOut = k; saveTable(); renderTable(); },
+    ]));
   }
 
   function customStakes() {
@@ -630,6 +819,18 @@
     [table.sb, table.bb, table.small, table.big] = n;
     table.stakes = `${table.small}/${table.big}`;
     saveTable(); renderTable();
+  }
+
+  // A made-up name for someone you don't know, like "Guest Blue Hawk". Rename them any time.
+  const ADJ = ['Red', 'Blue', 'Green', 'Gold', 'Silver', 'Black', 'White', 'Gray', 'Orange', 'Purple', 'Brown', 'Teal', 'Lucky', 'Quiet', 'Loud', 'Tall', 'Old', 'Young', 'Happy', 'Grumpy'];
+  const ANIMAL = ['Hawk', 'Bear', 'Wolf', 'Fox', 'Owl', 'Shark', 'Tiger', 'Moose', 'Otter', 'Eagle', 'Bison', 'Cobra', 'Mule', 'Crow', 'Lynx', 'Goose', 'Raven', 'Badger', 'Panda', 'Whale'];
+  function randomName() {
+    const taken = new Set(Object.values(data.players).map((p) => p.name.toLowerCase()));
+    for (let i = 0; i < 200; i++) {
+      const n = `Guest ${ADJ[Math.floor(Math.random() * ADJ.length)]} ${ANIMAL[Math.floor(Math.random() * ANIMAL.length)]}`;
+      if (!taken.has(n.toLowerCase())) return n;
+    }
+    return 'Guest ' + Date.now().toString(36);
   }
 
   function seatedElsewhere(pid, s) {
@@ -653,6 +854,7 @@
           const other = seatedElsewhere(p.id, s);
           return `<button class="menuitem" data-pid="${p.id}">${esc(p.name)}${other ? ` <small class="muted">(now in seat ${other}, will move)</small>` : ''}</button>`;
         }).join('')}</div>
+        <button class="menuitem" data-do="randomp">🎲 Unknown player (make up a name)</button>
         <button class="menuitem" data-pid="${ME_ID}">Me (this is my seat)</button>
         <button class="menuitem" data-pid="">Empty seat</button>
         <button class="menuitem muted" data-x="1">Cancel</button>
@@ -663,11 +865,13 @@
       inp.addEventListener('keydown', (e) => { if (e.key === 'Enter' && q.trim()) $modal.querySelector('[data-new]') ? addNew() : null; });
       const nb = $modal.querySelector('[data-new]');
       if (nb) nb.addEventListener('click', addNew);
+      $modal.querySelector('[data-do=randomp]').addEventListener('click', () => { q = randomName(); addNew(true); });
       $modal.querySelectorAll('[data-pid]').forEach((el) => el.addEventListener('click', () => assign(el.dataset.pid || null)));
       $modal.querySelector('[data-x]').addEventListener('click', closeModal);
     }
-    async function addNew() {
+    async function addNew(unknown) {
       const p = { id: uid('p'), name: q.trim(), notes: '', created: Date.now(), lastSeen: Date.now() };
+      if (unknown === true) p.unknown = true;
       try { await DB.put('players', p); } catch (e) { toast('Could not save player: ' + e.message); return; }
       data.players[p.id] = p;
       assign(p.id);
@@ -804,6 +1008,9 @@
     const recent = data.hands.slice(-30).reverse();
     $app.innerHTML = `
       <div class="pad">
+        <h3>Sessions</h3>
+        ${pastSessions.length ? pastSessions.slice(-20).reverse().map((x) => `<div class="hrow"><span>${new Date(x.start).toLocaleDateString()} · ${esc(x.room || '')} · $${esc(x.stakes)} · ${hoursText(x.start, x.end)}</span>
+          <span>${x.hands} hands · you <b class="${x.net > 0 ? 'pos' : x.net < 0 ? 'neg' : ''}">${signed(x.net)}</b>${x.unknown ? ` <small class="muted">(${x.unknown} missing cards)</small>` : ''}</span></div>`).join('') : '<p class="muted small">No finished sessions yet.</p>'}
         <h3>Send to your PC</h3>
         <button class="big wide" data-do="export">Export everything (backup + stats)</button>
         <p class="muted small">Makes one file with every hand, every player and the opponent averages for the simulator. Save it to Google Drive or email it to yourself, then copy it into the BigOSim\\tracker\\data folder.</p>
@@ -918,6 +1125,8 @@
       note: 'opponent_summary uses the same terms as config/profiles/typical_live.toml (fractions 0-1). hands[] is the full record.',
       opponent_summary: { all: Stats.profileSummary(opp), by_position: byPos },
       players: Object.values(data.players),
+      sessions: pastSessions.concat(session ? [session] : []),
+      rooms: table.rooms,
       hands: data.hands,
     };
     shareOrDownload(`bigo-tracker-${stamp()}.json`, JSON.stringify(out, null, 1), 'application/json');

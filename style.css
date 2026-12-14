@@ -131,3 +131,11 @@ table.hc td small { display: block; color: var(--muted); }
 .neg { color: #f08a8a; font-weight: 700; }
 
 .danger { background: #5c1f1f; border-color: #8a2e2e; margin-top: 14px; }
+
+/* sessions, rooms, table stats */
+.sessbar { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; text-align: left; margin-bottom: 8px; }
+.tstats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 6px 0 2px; }
+.tstats div { background: var(--card); border-radius: 8px; padding: 6px 2px; display: flex; flex-direction: column; align-items: center; }
+.tstats b { font-size: 18px; } .tstats small { font-size: 11px; color: var(--muted); text-align: center; }
+.sitoutrow { opacity: .5; font-size: 14px; padding: 8px 10px; border: 1px dashed var(--line); border-radius: 10px; margin: 4px 0; }
+.outbtn.auto { background: #3b3b16; }
