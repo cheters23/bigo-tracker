@@ -1,7 +1,7 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.3.2';
+  const APP_VERSION = '1.4.0';
   const ME_ID = 'me';
   const DELETED_ID = '__deleted'; // seat of a player who was deleted: the hand is kept, their stats are not
   const STAKES = {
@@ -59,7 +59,7 @@
   function money(x) { return '$' + (Math.round(x * 100) / 100); }
   function cardHtml(c) { return c ? `<span class="card s-${c[1]}">${c[0] === 'T' ? '10' : c[0]}${SUIT_SYM[c[1]]}</span>` : '<span class="card empty">?</span>'; }
   function cardsHtml(list, n) { const out = []; for (let i = 0; i < (n || list.length); i++) out.push(cardHtml(list[i])); return out.join(''); }
-  function invalidateStats() { statsCache = null; }
+  function invalidateStats() { statsCache = null; stripCache = { key: '', html: '' }; }
   function stats() { return statsCache || (statsCache = Stats.compute(data.hands)); }
 
   const $app = document.getElementById('app');
@@ -183,7 +183,7 @@
 
   // A hand with no actions yet always follows the current table setup.
   function refreshFreshHand() {
-    if (!current || current.actions.length || current.phase !== 'play') return;
+    if (!current || current.editing || current.actions.length || current.phase !== 'play') return;
     const dealt = dealtSeats();
     if (dealt.length < 2) return;
     if (!seatedIn().includes(table.button)) table.button = nextOccupied(table.button);
@@ -200,7 +200,7 @@
   function renderHand() {
     refreshFreshHand();
     // No session yet and the hand hasn't started: show the Start session screen instead.
-    if (!session && current && !current.actions.length && current.phase === 'play') { current = null; saveCurrent(); }
+    if (!session && current && !current.editing && !current.actions.length && current.phase === 'play') { current = null; saveCurrent(); }
     if (!current) return renderNoHand();
     const st = Engine.replay(current);
     if (st.done && current.phase !== 'showdown') { current.phase = 'showdown'; saveCurrent(); }
@@ -232,7 +232,7 @@
 
     const bets = st.level === 0 ? 'no bet' : st.level + (st.level === 1 ? ' bet' : ' bets') + (st.canRaise ? '' : ' (capped)');
     $app.innerHTML = `
-      ${session ? '' : '<button class="nosess" data-do="sesshere">No session running. Tap to start one with this hand.</button>'}
+      ${current.editing ? editBanner() : session ? '' : '<button class="nosess" data-do="sesshere">No session running. Tap to start one with this hand.</button>'}
       <div class="handhead">
         <div><b>${STREET_NAME[st.street]}</b> · ${bets}</div>
         <div>Pot <b>${money(st.pot)}</b> <small>(${potBB.toFixed(1)} big bets)</small></div>
@@ -258,6 +258,7 @@
     $app.querySelector('[data-do=handmenu]').addEventListener('click', handMenu);
     const ts = $app.querySelector('[data-do=tstats]');
     if (ts) ts.addEventListener('click', showSessionStats);
+    wireEditBanner();
     const sh = $app.querySelector('[data-do=sesshere]');
     if (sh) sh.addEventListener('click', () => {
       const r = room();
@@ -480,6 +481,14 @@
   }
 
   function handMenu() {
+    if (current.editing) {
+      menu('Editing a saved hand', [
+        ['Change who was in a seat', changeSeatPlayer],
+        ['Clear all actions and re-enter them', () => { current.actions = []; current.phase = 'play'; saveCurrent(); render(); }],
+        ['Cancel edit (keep the saved version)', cancelEdit],
+      ]);
+      return;
+    }
     menu('This hand', [
       ['Discard this hand (misdeal / mistake)', () => {
         if (!confirm('Throw away this hand? Nothing from it will be saved, including its photos.')) return;
@@ -507,6 +516,7 @@
     </div>`;
     const others = st.order.filter((s) => st.players[s].folded && current.shown[s] && current.shown[s].length);
     $app.innerHTML = `
+      ${current.editing ? editBanner() : ''}
       <div class="pad">
         <h2>Hand over</h2>
         <p>${winnerNote}</p>
@@ -518,10 +528,10 @@
         <button class="link" data-do="othershow">+ Someone else showed their cards</button>
         ${handCheckHtml(current, st)}
         <div class="endbtns">
-          <button class="big wide go" data-do="save">Save hand &amp; next</button>
+          <button class="big wide go" data-do="save">${current.editing ? 'Save changes' : 'Save hand &amp; next'}</button>
           <button data-do="back">↶ Back (undo last action)</button>
         </div>
-        ${session ? `<h3>This session</h3>${sessionBar(sessionSummary(session.id))}${tableStatsHtml(session.id)}` : ''}
+        ${session && !current.editing ? `<h3>This session</h3>${sessionBar(sessionSummary(session.id))}${tableStatsHtml(session.id)}` : ''}
       </div>`;
     $app.querySelectorAll('[data-muck]').forEach((el) => el.addEventListener('click', () => {
       const s = +el.dataset.muck;
@@ -548,6 +558,7 @@
       menu('Who showed?', opts);
     });
     $app.querySelector('[data-do=save]').addEventListener('click', saveHand);
+    wireEditBanner();
     $app.querySelector('[data-do=back]').addEventListener('click', undo);
   }
 
@@ -597,6 +608,7 @@
   }
 
   async function saveHand() {
+    if (current.editing) return saveEdit();
     const h = Object.assign({}, current);
     delete h.phase;
     try { await DB.put('hands', h); } catch (e) { toast('Save failed: ' + e.message); return; }
@@ -607,6 +619,62 @@
     current = null; saveCurrent();
     toast('Hand saved');
     newHand(); // go straight to the next hand
+  }
+
+  // ---------- Editing a saved hand ----------
+  // The saved hand opens in the normal hand screens. A hand that was waiting to be dealt is set
+  // aside and comes back when the edit is saved or cancelled.
+  function editHand(id) {
+    const h = data.hands.find((x) => x.id === id);
+    if (!h) return;
+    if (current && current.actions.length && !current.editing) { toast('Finish or discard the hand in progress first'); return; }
+    if (current && !current.editing) DB.saveLocal('bigo.stash', current);
+    current = JSON.parse(JSON.stringify(h));
+    current.editing = true;
+    current.shown = current.shown || {}; current.board = current.board || []; current.photos = current.photos || [];
+    current.phase = Engine.replay(current).done ? 'showdown' : 'play';
+    saveCurrent();
+    closeModal();
+    tab = 'hand'; render(); window.scrollTo(0, 0);
+  }
+  function editBanner() {
+    return `<div class="editbar">Editing the hand from ${new Date(current.date).toLocaleString([], { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+      <span><button data-do="editseats">Players</button> <button data-do="canceledit">Cancel</button></span></div>`;
+  }
+  function wireEditBanner() {
+    const b = $app.querySelector('[data-do=canceledit]');
+    if (b) b.addEventListener('click', cancelEdit);
+    const p = $app.querySelector('[data-do=editseats]');
+    if (p) p.addEventListener('click', changeSeatPlayer);
+  }
+  function endEdit(msg) {
+    current = DB.loadLocal('bigo.stash', null);
+    DB.saveLocal('bigo.stash', null);
+    saveCurrent();
+    tab = 'more'; render();
+    toast(msg);
+  }
+  function cancelEdit() {
+    if (!confirm('Stop editing? Your changes to this hand will be thrown away.')) return;
+    endEdit('Edit cancelled');
+  }
+  async function saveEdit() {
+    const h = Object.assign({}, current);
+    delete h.phase; delete h.editing;
+    try { await DB.put('hands', h); } catch (e) { toast('Save failed: ' + e.message); return; }
+    const i = data.hands.findIndex((x) => x.id === h.id);
+    if (i >= 0) data.hands[i] = h; else data.hands.push(h);
+    invalidateStats();
+    endEdit('Changes saved');
+  }
+  function changeSeatPlayer() {
+    const st = Engine.replay(current);
+    menu('Which seat?', st.order.map((s) => [`Seat ${s} · ${st.pos[s]} · ${pname(current.players[s])}`, () => {
+      const others = Object.values(data.players).filter((p) => !p.mergedInto).sort((a, b) => a.name.localeCompare(b.name));
+      const opts = [['Me', ME_ID]].concat(others.map((p) => [p.name, p.id]))
+        .filter(([, id]) => !Object.keys(current.players).some((k) => +k !== s && current.players[k] === id));
+      menu(`Seat ${s}: who was it?`, opts.map(([n, id]) => [n, () => { current.players[s] = id; saveCurrent(); render(); }]));
+    }]));
   }
 
   // ---------- Photos ----------
@@ -1146,9 +1214,10 @@
     $modal.innerHTML = `<div class="sheet tall"><div class="sheethead"><b>Hand ${new Date(h.date).toLocaleString()}</b></div>
       <div class="hist">${lines.join('')}</div>
       ${(h.photos || []).length ? `<button class="wide" data-m="photos">📷 See ${h.photos.length} photo${h.photos.length > 1 ? 's' : ''}</button>` : ''}
-      <div class="sheetbtns"><button data-m="del">Delete hand</button><button class="go" data-m="close">Close</button></div></div>`;
+      <div class="sheetbtns"><button data-m="del">Delete hand</button><button data-m="edit">Edit hand</button><button class="go" data-m="close">Close</button></div></div>`;
     $modal.classList.add('open');
     $modal.querySelector('[data-m=close]').addEventListener('click', closeModal);
+    $modal.querySelector('[data-m=edit]').addEventListener('click', () => editHand(id));
     const pb = $modal.querySelector('[data-m=photos]');
     if (pb) pb.addEventListener('click', () => viewHandPhotos(id, false, () => handDetail(id)));
     $modal.querySelector('[data-m=del]').addEventListener('click', async () => {
