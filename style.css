@@ -139,3 +139,5 @@ table.hc td small { display: block; color: var(--muted); }
 .tstats b { font-size: 18px; } .tstats small { font-size: 11px; color: var(--muted); text-align: center; }
 .sitoutrow { opacity: .5; font-size: 14px; padding: 8px 10px; border: 1px dashed var(--line); border-radius: 10px; margin: 4px 0; }
 .outbtn.auto { background: #3b3b16; }
+
+.nosess { width: 100%; border-radius: 0; background: #5a4410; border: none; padding: 10px; font-weight: 600; }

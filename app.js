@@ -1,7 +1,7 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.3.0';
+  const APP_VERSION = '1.3.1';
   const ME_ID = 'me';
   const DELETED_ID = '__deleted'; // seat of a player who was deleted: the hand is kept, their stats are not
   const STAKES = {
@@ -198,6 +198,8 @@
 
   function renderHand() {
     refreshFreshHand();
+    // No session yet and the hand hasn't started: show the Start session screen instead.
+    if (!session && current && !current.actions.length && current.phase === 'play') { current = null; saveCurrent(); }
     if (!current) return renderNoHand();
     const st = Engine.replay(current);
     if (st.done && current.phase !== 'showdown') { current.phase = 'showdown'; saveCurrent(); }
@@ -229,6 +231,7 @@
 
     const bets = st.level === 0 ? 'no bet' : st.level + (st.level === 1 ? ' bet' : ' bets') + (st.canRaise ? '' : ' (capped)');
     $app.innerHTML = `
+      ${session ? '' : '<button class="nosess" data-do="sesshere">No session running. Tap to start one with this hand.</button>'}
       <div class="handhead">
         <div><b>${STREET_NAME[st.street]}</b> · ${bets}</div>
         <div>Pot <b>${money(st.pot)}</b> <small>(${potBB.toFixed(1)} big bets)</small></div>
@@ -251,6 +254,14 @@
     $app.querySelectorAll('[data-act]').forEach((el) => el.addEventListener('click', () => act(toAct, el.dataset.act)));
     $app.querySelector('[data-do=undo]').addEventListener('click', undo);
     $app.querySelector('[data-do=handmenu]').addEventListener('click', handMenu);
+    const sh = $app.querySelector('[data-do=sesshere]');
+    if (sh) sh.addEventListener('click', () => {
+      const r = room();
+      session = { id: uid('s'), start: Date.now(), room: r ? r.name : null, stakes: table.stakes };
+      saveSession();
+      current.sessionId = session.id; saveCurrent();
+      toast('Session started'); renderHand();
+    });
     $app.querySelectorAll('.seatrow').forEach((el) => el.addEventListener('click', () => seatMenu(+el.dataset.seat, st)));
     wireCardBar();
   }
@@ -821,16 +832,13 @@
     saveTable(); renderTable();
   }
 
-  // A made-up name for someone you don't know, like "Guest Blue Hawk". Rename them any time.
-  const ADJ = ['Red', 'Blue', 'Green', 'Gold', 'Silver', 'Black', 'White', 'Gray', 'Orange', 'Purple', 'Brown', 'Teal', 'Lucky', 'Quiet', 'Loud', 'Tall', 'Old', 'Young', 'Happy', 'Grumpy'];
-  const ANIMAL = ['Hawk', 'Bear', 'Wolf', 'Fox', 'Owl', 'Shark', 'Tiger', 'Moose', 'Otter', 'Eagle', 'Bison', 'Cobra', 'Mule', 'Crow', 'Lynx', 'Goose', 'Raven', 'Badger', 'Panda', 'Whale'];
+  // Name for someone you don't know: RND- plus the date and time, e.g. RND-20261214133501.
   function randomName() {
-    const taken = new Set(Object.values(data.players).map((p) => p.name.toLowerCase()));
-    for (let i = 0; i < 200; i++) {
-      const n = `Guest ${ADJ[Math.floor(Math.random() * ADJ.length)]} ${ANIMAL[Math.floor(Math.random() * ANIMAL.length)]}`;
-      if (!taken.has(n.toLowerCase())) return n;
-    }
-    return 'Guest ' + Date.now().toString(36);
+    const d = new Date(); const p = (n) => String(n).padStart(2, '0');
+    const base = `RND-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    const taken = new Set(Object.values(data.players).map((x) => x.name));
+    if (!taken.has(base)) return base;
+    for (let i = 2; ; i++) if (!taken.has(`${base}-${i}`)) return `${base}-${i}`;
   }
 
   function seatedElsewhere(pid, s) {
@@ -854,7 +862,7 @@
           const other = seatedElsewhere(p.id, s);
           return `<button class="menuitem" data-pid="${p.id}">${esc(p.name)}${other ? ` <small class="muted">(now in seat ${other}, will move)</small>` : ''}</button>`;
         }).join('')}</div>
-        <button class="menuitem" data-do="randomp">🎲 Unknown player (make up a name)</button>
+        <button class="menuitem" data-do="randomp">🎲 Unknown player (RND- name)</button>
         <button class="menuitem" data-pid="${ME_ID}">Me (this is my seat)</button>
         <button class="menuitem" data-pid="">Empty seat</button>
         <button class="menuitem muted" data-x="1">Cancel</button>
