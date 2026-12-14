@@ -388,14 +388,15 @@
     if (hands.length) {
       const s = Stats.compute(hands);
       const opp = Stats.combine(Object.keys(s.byPlayer).filter((k) => k !== ME_ID).map((k) => s.byPlayer[k])).all;
-      let river = 0, sd = 0, sdHands = 0;
+      let river = 0, sd = 0, sdHands = 0, flop = 0;
       hands.forEach((h) => {
         const r = Engine.replay(h);
+        flop += r.streetStart[1] ? r.streetStart[1].length : 0;
         river += r.streetStart[3] ? r.streetStart[3].length : 0;
         if (r.result === 'showdown') { sdHands++; sd += r.order.filter((x) => !r.players[x].folded).length; }
       });
       const pc = (a, b) => (b ? Math.round((100 * a) / b) : 0);
-      html = `<button class="tstrip" data-do="tstats">Table (${hands.length}h): VPIP ${pc(opp.vpip, opp.hands)}% · PFR ${pc(opp.pfr, opp.hands)}% · River ${(river / hands.length).toFixed(1)} · SD ${sdHands ? (sd / sdHands).toFixed(1) : '–'}</button>`;
+      html = `<button class="tstrip" data-do="tstats">Table (${hands.length}h): VPIP ${pc(opp.vpip, opp.hands)}% · Flop ${(flop / hands.length).toFixed(1)} · PFR ${pc(opp.pfr, opp.hands)}% · River ${(river / hands.length).toFixed(1)} · SD ${sdHands ? (sd / sdHands).toFixed(1) : '–'}</button>`;
     }
     stripCache = { key, html };
     return html;
