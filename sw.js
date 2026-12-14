@@ -1,5 +1,5 @@
 // Big O Tracker offline support: keep the app files on the phone so it works with no signal.
-const CACHE = 'bigo-tracker-v10';
+const CACHE = 'bigo-tracker-v11';
 const FILES = ['./', 'index.html', 'style.css', 'engine.js', 'stats.js', 'handeval.js', 'db.js', 'app.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png'];
 self.addEventListener('install', (e) => {

@@ -941,6 +941,18 @@
     return Stats.combine(Object.keys(s.byPlayer).filter((id) => id !== ME_ID).map((id) => s.byPlayer[id]));
   }
 
+  // Add a player from the Players tab (not seated anywhere yet).
+  async function createPlayer(name, unknown) {
+    const dup = Object.values(data.players).find((p) => !p.mergedInto && p.name.toLowerCase() === name.toLowerCase());
+    if (dup) { toast(`${dup.name} is already on your list`); return; }
+    const p = { id: uid('p'), name, notes: '', created: Date.now(), lastSeen: Date.now() };
+    if (unknown) p.unknown = true;
+    try { await DB.put('players', p); } catch (e) { toast('Could not save player: ' + e.message); return; }
+    data.players[p.id] = p;
+    toast(`Added ${name}`);
+    renderPlayers();
+  }
+
   function renderPlayers() {
     const s = stats();
     const opp = opponentsRecord().all;
@@ -949,6 +961,7 @@
     const short = (st) => st ? `${Math.round(100 * st.vpip / Math.max(1, st.hands))}% / ${Math.round(100 * st.pfr / Math.max(1, st.hands))}%` : '–';
     $app.innerHTML = `
       <div class="pad">
+        <div class="smallbtns"><button class="go" data-do="addp">+ Add player</button><button data-do="addrnd">🎲 Add unknown (RND-)</button></div>
         <button class="prow opp" data-pid="__opp">
           <span class="nm">All opponents <small>${opp.hands} player-hands</small></span>
           <span class="nums">${short(opp.hands ? opp : null)}</span>
@@ -960,6 +973,11 @@
         ${s.byPlayer[ME_ID] ? `<button class="prow" data-pid="${ME_ID}"><span class="nm">Me <small>${s.byPlayer[ME_ID].all.hands} hands</small></span><span class="nums">${short(s.byPlayer[ME_ID].all)}</span></button>` : ''}
       </div>`;
     $app.querySelectorAll('[data-pid]').forEach((el) => el.addEventListener('click', () => { playerView = { id: el.dataset.pid, pos: 'All' }; render(); }));
+    $app.querySelector('[data-do=addp]').addEventListener('click', () => {
+      const v = prompt('New player name (or a description, like Red hat Mike)');
+      if (v && v.trim()) createPlayer(v.trim());
+    });
+    $app.querySelector('[data-do=addrnd]').addEventListener('click', () => createPlayer(randomName(), true));
   }
 
   function renderPlayer() {
