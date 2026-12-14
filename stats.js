@@ -9,7 +9,7 @@
       limp: 0, limpRaised: 0, limpFold: 0, limpCall: 0, limpReraise: 0,
       threeBetOpp: 0, threeBet: 0,
       facedRaise: 0, foldToRaise: 0,
-      sawFlop: 0, wtsd: 0, showdownWithCards: 0,
+      sawFlop: 0, sawRiver: 0, wtsd: 0, showdownWithCards: 0,
       flopCheckedToOpp: 0, flopCheckedToBet: 0,
       flopFirstOpp: 0, flopFirstBet: 0,
       // Facing a bet (one bet) and facing a raise, per street after the flop: [opportunities, fold, call, raise]
@@ -56,6 +56,7 @@
     const flopSeen = st.streetStart[1] && st.streetStart[1].includes(seat);
     if (flopSeen) {
       s.sawFlop = 1;
+      if (st.streetStart[3] && st.streetStart[3].includes(seat)) s.sawRiver = 1;
       if (st.result === 'showdown' && !st.players[seat].folded) {
         s.wtsd = 1;
         if (hand.shown && hand.shown[seat] && hand.shown[seat].length) s.showdownWithCards = 1;
@@ -137,6 +138,7 @@
       ['Raise flop bet', ...vb(1, 3), 'Facing one bet on the flop'],
       ['Fold to turn bet', ...vb(2, 1), 'Facing one bet on the turn'],
       ['Fold to river bet', ...vb(3, 1), 'Facing one bet on the river'],
+      ['Saw the river', s.sawRiver, s.hands, 'Of all hands dealt'],
       ['Went to showdown', s.wtsd, s.sawFlop, 'Of the hands where they saw the flop'],
       ['Showed cards at showdown', s.showdownWithCards, s.wtsd, 'Showdowns where you entered their cards'],
     ];

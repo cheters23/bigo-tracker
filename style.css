@@ -141,3 +141,6 @@ table.hc td small { display: block; color: var(--muted); }
 .outbtn.auto { background: #3b3b16; }
 
 .nosess { width: 100%; border-radius: 0; background: #5a4410; border: none; padding: 10px; font-weight: 600; }
+
+.tstrip { width: 100%; border-radius: 0; border: none; border-bottom: 1px solid var(--line); background: #10281f; font-size: 13px; padding: 7px 8px; color: var(--gold); }
+.seatrow .nm .rs { color: #b9d4c8; font-size: 11.5px; letter-spacing: -0.2px; }

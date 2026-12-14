@@ -1,7 +1,7 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.3.1';
+  const APP_VERSION = '1.3.2';
   const ME_ID = 'me';
   const DELETED_ID = '__deleted'; // seat of a player who was deleted: the hand is kept, their stats are not
   const STAKES = {
@@ -152,6 +152,7 @@
     };
     saveCurrent();
     render();
+    window.scrollTo(0, 0);
   }
 
   function nextOccupied(from) {
@@ -224,7 +225,7 @@
       else if (st.street === 0 && s === st.sbSeat) status = '<span class="muted">small blind</span>';
       return `<button class="seatrow ${s === toAct ? 'toact' : ''} ${p.folded ? 'folded' : ''}" data-seat="${s}">
         <span class="pos">${st.pos[s]}</span>
-        <span class="nm">${esc(pname(current.players[s]))}${current.players[s] === ME_ID ? ' <span class="tag">you</span>' : ''}<small>seat ${s}</small></span>
+        <span class="nm">${esc(pname(current.players[s]))}${current.players[s] === ME_ID ? ' <span class="tag">you</span>' : ''}<small>seat ${s}${rowStats(current.players[s])}</small></span>
         <span class="st">${s === toAct ? '<b>TO ACT</b>' : status}</span>
       </button>`;
     }).join('');
@@ -236,6 +237,7 @@
         <div><b>${STREET_NAME[st.street]}</b> · ${bets}</div>
         <div>Pot <b>${money(st.pot)}</b> <small>(${potBB.toFixed(1)} big bets)</small></div>
       </div>
+      ${session ? tableStrip(session.id) : ''}
       ${cardBar(st)}
       <div class="seats">${rows}${current.sitOut ? `<div class="sitoutrow">${esc(pname(seat(current.sitOut).pid))} · seat ${current.sitOut} · sitting out this hand (${esc(current.room || '')} rule)</div>` : ''}</div>
       <div class="actionbar">
@@ -254,6 +256,8 @@
     $app.querySelectorAll('[data-act]').forEach((el) => el.addEventListener('click', () => act(toAct, el.dataset.act)));
     $app.querySelector('[data-do=undo]').addEventListener('click', undo);
     $app.querySelector('[data-do=handmenu]').addEventListener('click', handMenu);
+    const ts = $app.querySelector('[data-do=tstats]');
+    if (ts) ts.addEventListener('click', showSessionStats);
     const sh = $app.querySelector('[data-do=sesshere]');
     if (sh) sh.addEventListener('click', () => {
       const r = room();
@@ -264,6 +268,14 @@
     });
     $app.querySelectorAll('.seatrow').forEach((el) => el.addEventListener('click', () => seatMenu(+el.dataset.seat, st)));
     wireCardBar();
+  }
+
+  // VPIP / preflop raise / saw river / showdown for a player, all their tracked hands.
+  function rowStats(pid) {
+    const r = stats().byPlayer[pid];
+    if (!r || !r.all.hands) return ' · new';
+    const a = r.all, p = (x) => Math.round((100 * x) / a.hands);
+    return ` · <span class="rs">VPIP ${p(a.vpip)} · PFR ${p(a.pfr)} · Riv ${p(a.sawRiver)} · SD ${p(a.wtsd)} · ${a.hands}h</span>`;
   }
 
   function heroSeat() {
@@ -367,6 +379,28 @@
     return { hands: hands.length, played, net, unknown, lastHand: hands.length ? hands[hands.length - 1].date : 0 };
   }
   // Table-wide numbers for this session (opponents only for VPIP and raise %).
+  let stripCache = { key: '', html: '' };
+  function tableStrip(id) {
+    const hands = data.hands.filter((h) => h.sessionId === id);
+    const key = id + ':' + hands.length;
+    if (stripCache.key === key) return stripCache.html;
+    let html = '';
+    if (hands.length) {
+      const s = Stats.compute(hands);
+      const opp = Stats.combine(Object.keys(s.byPlayer).filter((k) => k !== ME_ID).map((k) => s.byPlayer[k])).all;
+      let river = 0, sd = 0, sdHands = 0;
+      hands.forEach((h) => {
+        const r = Engine.replay(h);
+        river += r.streetStart[3] ? r.streetStart[3].length : 0;
+        if (r.result === 'showdown') { sdHands++; sd += r.order.filter((x) => !r.players[x].folded).length; }
+      });
+      const pc = (a, b) => (b ? Math.round((100 * a) / b) : 0);
+      html = `<button class="tstrip" data-do="tstats">Table (${hands.length}h): VPIP ${pc(opp.vpip, opp.hands)}% · PFR ${pc(opp.pfr, opp.hands)}% · River ${(river / hands.length).toFixed(1)} · SD ${sdHands ? (sd / sdHands).toFixed(1) : '–'}</button>`;
+    }
+    stripCache = { key, html };
+    return html;
+  }
+
   function tableStatsHtml(id) {
     const hands = data.hands.filter((h) => h.sessionId === id);
     if (!hands.length) return '';
