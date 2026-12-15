@@ -1,7 +1,7 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.4.1';
+  const APP_VERSION = '1.4.2';
   const ME_ID = 'me';
   const DELETED_ID = '__deleted'; // seat of a player who was deleted: the hand is kept, their stats are not
   const STAKES = {
@@ -244,7 +244,7 @@
         <div><button class="eye" data-do="names">${table.hideNames ? '#' : 'Aa'}</button> <b>${STREET_NAME[st.street]}</b> · ${bets}</div>
         <div>Pot <b>${money(st.pot)}</b> <small>(${potBB.toFixed(1)} big bets)</small></div>
       </div>
-      ${session ? tableStrip(session.id) : ''}
+      ${tableEstimate(current)}
       ${cardBar(st)}
       <div class="seats">${rows}${nFolded ? `<div class="foldnote">${nFolded} folded · Undo brings them back</div>` : ''}${current.sitOut ? `<div class="sitoutrow">${esc(dn(current.sitOut, seat(current.sitOut).pid))} · sitting out this hand (${esc(current.room || '')} rule)</div>` : ''}</div>
       <div class="actionbar">
@@ -268,7 +268,7 @@
       toast(table.hideNames ? 'Showing seat numbers' : 'Showing names');
     });
     const ts = $app.querySelector('[data-do=tstats]');
-    if (ts) ts.addEventListener('click', showSessionStats);
+    if (ts) ts.addEventListener('click', () => (session ? showSessionStats() : toast('Estimated from these players’ past hands')));
     wireEditBanner();
     const sh = $app.querySelector('[data-do=sesshere]');
     if (sh) sh.addEventListener('click', () => {
@@ -391,6 +391,39 @@
     return { hands: hands.length, played, net, unknown, lastHand: hands.length ? hands[hands.length - 1].date : 0 };
   }
   // Table-wide numbers for this session (opponents only for VPIP and raise %).
+  // Table line on the hand screen: built from the all-time stats of the players dealt in right now,
+  // so it is useful from the first hand of a session. A player with few hands is blended toward
+  // the average opponent (as if they had 20 extra average hands), and a brand-new player counts as
+  // an average opponent.
+  const PRIOR_HANDS = 20;
+  function tableEstimate(h) {
+    const all = stats().byPlayer;
+    const oppAll = opponentsRecord().all;
+    const base = (x, d) => (oppAll.hands >= 30 ? x / oppAll.hands : d);
+    const prior = {
+      vpip: base(oppAll.vpip, 0.75), pfr: base(oppAll.pfr, 0.015), flop: base(oppAll.sawFlop, 0.75),
+      river: base(oppAll.sawRiver, 0.45), sd: base(oppAll.wtsd, 0.35),
+    };
+    const rate = (r, key, field) => {
+      const n = r ? r.all.hands : 0, x = r ? r.all[field] : 0;
+      return (x + PRIOR_HANDS * prior[key]) / (n + PRIOR_HANDS);
+    };
+    let vpip = 0, pfr = 0, nOpp = 0, known = 0, flop = 0, river = 0, sd = 0;
+    Object.keys(h.players).forEach((seatNo) => {
+      const pid = h.players[seatNo];
+      const r = all[pid];
+      if (pid !== ME_ID) {
+        nOpp++;
+        if (r && r.all.hands >= 10) known++;
+        vpip += rate(r, 'vpip', 'vpip'); pfr += rate(r, 'pfr', 'pfr');
+      }
+      flop += rate(r, 'flop', 'sawFlop'); river += rate(r, 'river', 'sawRiver'); sd += rate(r, 'sd', 'wtsd');
+    });
+    if (!nOpp) return '';
+    const pc = (x) => Math.round((100 * x) / nOpp);
+    return `<button class="tstrip" data-do="tstats">Table: VPIP ${pc(vpip)}% · Flop ${flop.toFixed(1)} · PFR ${pc(pfr)}% · River ${river.toFixed(1)} · SD ${sd.toFixed(1)} <small>· ${known}/${nOpp}</small></button>`;
+  }
+
   let stripCache = { key: '', html: '' };
   function tableStrip(id) {
     const hands = data.hands.filter((h) => h.sessionId === id);
@@ -440,7 +473,7 @@
       <div><b>${av(river)}</b><small>See river</small></div>
       <div><b>${sdHands ? (sd / sdHands).toFixed(1) : '–'}</b><small>At showdown</small></div>
       <div><b>${pc(sdHands, n)}</b><small>Hands to showdown</small></div>
-    </div><p class="muted small">This session, ${n} hands. VPIP and raise % are for opponents. Players per hand are averages.</p>`;
+    </div><p class="muted small">This session, ${n} hands. VPIP and raise % are for opponents. Players per hand are averages. The gold line on the hand screen is different: it estimates the players at the table now from all their past hands.</p>`;
   }
 
   function signed(x) { return (x > 0 ? '+' : x < 0 ? '−' : '') + '$' + Math.abs(x); }
