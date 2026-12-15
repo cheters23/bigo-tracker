@@ -147,3 +147,6 @@ table.hc td small { display: block; color: var(--muted); }
 
 .editbar { background: #23406b; padding: 8px 10px; display: flex; justify-content: space-between; align-items: center; font-size: 14px; font-weight: 600; }
 .editbar button { padding: 6px 12px; }
+
+.eye { padding: 2px 8px; font-size: 13px; border-radius: 8px; margin-right: 4px; }
+.foldnote { font-size: 13px; color: var(--muted); text-align: center; padding: 6px; }

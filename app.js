@@ -1,7 +1,7 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.4.0';
+  const APP_VERSION = '1.4.1';
   const ME_ID = 'me';
   const DELETED_ID = '__deleted'; // seat of a player who was deleted: the hand is kept, their stats are not
   const STAKES = {
@@ -54,6 +54,12 @@
   function seat(n) { return table.seats[n] || (table.seats[n] = { pid: null, out: false }); }
   function uid(prefix) { return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+  // On the live hand screens, show "Seat 3" instead of a name when names are hidden.
+  // Stats are still recorded under the player's name.
+  function dn(seatNo, pid) {
+    if (pid === ME_ID) return 'Me';
+    return table.hideNames ? `Seat ${seatNo}` : pname(pid);
+  }
   function cardsTitle(pid) { return pid === ME_ID ? 'Your cards' : pname(pid) + "'s cards"; }
   function pname(pid) { if (!pid) return 'Empty'; if (pid === ME_ID) return 'Me'; if (pid === DELETED_ID) return 'Deleted player'; return (data.players[pid] && data.players[pid].name) || '?'; }
   function money(x) { return '$' + (Math.round(x * 100) / 100); }
@@ -214,7 +220,8 @@
     const toAct = st.toAct;
     const potBB = st.pot / current.big;
 
-    const rows = st.order.map((s) => {
+    const nFolded = st.order.filter((s) => st.players[s].folded).length;
+    const rows = st.order.filter((s) => !st.players[s].folded).map((s) => {
       const p = st.players[s];
       const la = lastAct[s];
       let status = '';
@@ -225,7 +232,7 @@
       else if (st.street === 0 && s === st.sbSeat) status = '<span class="muted">small blind</span>';
       return `<button class="seatrow ${s === toAct ? 'toact' : ''} ${p.folded ? 'folded' : ''}" data-seat="${s}">
         <span class="pos">${st.pos[s]}</span>
-        <span class="nm">${esc(pname(current.players[s]))}${current.players[s] === ME_ID ? ' <span class="tag">you</span>' : ''}<small>seat ${s}${rowStats(current.players[s])}</small></span>
+        <span class="nm">${esc(dn(s, current.players[s]))}${current.players[s] === ME_ID ? ' <span class="tag">you</span>' : ''}<small>${table.hideNames ? '' : `seat ${s}`}${rowStats(current.players[s]).replace(/^ · /, table.hideNames ? '' : ' · ')}</small></span>
         <span class="st">${s === toAct ? '<b>TO ACT</b>' : status}</span>
       </button>`;
     }).join('');
@@ -234,14 +241,14 @@
     $app.innerHTML = `
       ${current.editing ? editBanner() : session ? '' : '<button class="nosess" data-do="sesshere">No session running. Tap to start one with this hand.</button>'}
       <div class="handhead">
-        <div><b>${STREET_NAME[st.street]}</b> · ${bets}</div>
+        <div><button class="eye" data-do="names">${table.hideNames ? '#' : 'Aa'}</button> <b>${STREET_NAME[st.street]}</b> · ${bets}</div>
         <div>Pot <b>${money(st.pot)}</b> <small>(${potBB.toFixed(1)} big bets)</small></div>
       </div>
       ${session ? tableStrip(session.id) : ''}
       ${cardBar(st)}
-      <div class="seats">${rows}${current.sitOut ? `<div class="sitoutrow">${esc(pname(seat(current.sitOut).pid))} · seat ${current.sitOut} · sitting out this hand (${esc(current.room || '')} rule)</div>` : ''}</div>
+      <div class="seats">${rows}${nFolded ? `<div class="foldnote">${nFolded} folded · Undo brings them back</div>` : ''}${current.sitOut ? `<div class="sitoutrow">${esc(dn(current.sitOut, seat(current.sitOut).pid))} · sitting out this hand (${esc(current.room || '')} rule)</div>` : ''}</div>
       <div class="actionbar">
-        <div class="who">${toAct ? esc(pname(current.players[toAct])) + ' · ' + st.pos[toAct] + (st.owed > 0 ? ' · to call ' + money(st.owed) : '') : ''}</div>
+        <div class="who">${toAct ? esc(dn(toAct, current.players[toAct])) + ' · ' + st.pos[toAct] + (st.owed > 0 ? ' · to call ' + money(st.owed) : '') : ''}</div>
         <div class="bigbtns">
           <button class="big fold" data-act="F">${b.fold}</button>
           <button class="big call" data-act="${b.callAct}">${b.call}</button>
@@ -256,6 +263,10 @@
     $app.querySelectorAll('[data-act]').forEach((el) => el.addEventListener('click', () => act(toAct, el.dataset.act)));
     $app.querySelector('[data-do=undo]').addEventListener('click', undo);
     $app.querySelector('[data-do=handmenu]').addEventListener('click', handMenu);
+    $app.querySelector('[data-do=names]').addEventListener('click', () => {
+      table.hideNames = !table.hideNames; saveTable(); renderHand();
+      toast(table.hideNames ? 'Showing seat numbers' : 'Showing names');
+    });
     const ts = $app.querySelector('[data-do=tstats]');
     if (ts) ts.addEventListener('click', showSessionStats);
     wireEditBanner();
@@ -470,7 +481,7 @@
 
   function seatMenu(s, st) {
     const p = st.players[s];
-    const name = pname(current.players[s]);
+    const name = dn(s, current.players[s]);
     const opts = [];
     if (!p.folded && !st.done) {
       opts.push(['Folded out of turn / I missed their fold', () => act(s, 'F')]);
@@ -509,7 +520,7 @@
     const mucked = current.mucked || (current.mucked = {});
     const shownRow = (s, label) => `<div class="sdwrap">
       <button class="sdrow" data-cards="${s}">
-        <span class="nm">${esc(pname(current.players[s]))} <small>${st.pos[s]}${label ? ' · ' + label : ''}</small></span>
+        <span class="nm">${esc(dn(s, current.players[s]))} <small>${st.pos[s]}${label ? ' · ' + label : ''}</small></span>
         <span class="cards">${mucked[s] ? '<span class="muted">mucked</span>' : current.shown[s] && current.shown[s].length ? cardsHtml(current.shown[s], 5) : '<span class="muted">tap to enter cards</span>'}</span>
       </button>
       ${!label && st.result === 'showdown' ? `<button class="muckbtn ${mucked[s] ? 'on' : ''}" data-muck="${s}">${mucked[s] ? 'Mucked' : 'Muck?'}</button>` : ''}
@@ -549,7 +560,7 @@
     wirePhotoStrip();
     $app.querySelector('[data-do=othershow]').addEventListener('click', () => {
       const opts = st.order.filter((s) => st.result !== 'showdown' || st.players[s].folded)
-        .map((s) => [`${pname(current.players[s])} (${st.pos[s]})`, () => {
+        .map((s) => [`${dn(s, current.players[s])} (${st.pos[s]})`, () => {
           pickCards(cardsTitle(current.players[s]), current.shown[s] || [], 5, 5, usedCards(['shown', s]), (cards) => {
             if (cards.length) current.shown[s] = cards; else delete current.shown[s];
             saveCurrent(); renderHand();
@@ -565,7 +576,7 @@
   // Who wins high and low, and each player's result after rake.
   function handCheckHtml(h, st) {
     const r = HandEval.settle(h, st);
-    const nm = (s) => esc(pname(h.players[s]));
+    const nm = (s) => esc(h === current ? dn(s, h.players[s]) : pname(h.players[s]));
     let head;
     if (r.status === 'needs') {
       const miss = r.missing.map((m) => (m === 'board' ? 'the full board' : nm(m) + "'s cards (or tap Muck?)")).join(', ');
@@ -865,6 +876,7 @@
         <p class="muted small">Blinds $${table.sb} / $${table.bb}, bets $${table.small} / $${table.big}. <button class="link" data-do="custom">Change</button></p>
         <p class="muted small">Rake $${table.rakeFlop} once a flop is dealt, $${table.rakeRaised} if a preflop raise wins with no flop, none on a walk or chop. <button class="link" data-do="rake">Change</button></p>
         <h3>Seats <small class="muted">tap a name to change it · D = dealer button</small></h3>
+        <button class="wide" data-do="clearseats">Clear all seats (new table)</button>
         ${rows.join('')}
         <div class="chips">
           <span class="small">Seats at table:</span>
@@ -890,6 +902,15 @@
     }));
     $app.querySelectorAll('[data-cap]').forEach((el) => el.addEventListener('click', () => { table.cap = +el.dataset.cap; saveTable(); renderTable(); }));
     $app.querySelector('[data-do=custom]').addEventListener('click', customStakes);
+    $app.querySelector('[data-do=clearseats]').addEventListener('click', () => {
+      if (current && current.actions.length && !current.editing) { toast('Finish or discard the hand in progress first'); return; }
+      if (!confirm('Empty every seat except yours? Players and their stats are kept; they just leave the table.')) return;
+      for (let k = 1; k <= table.numSeats; k++) {
+        const x = seat(k);
+        if (x.pid !== ME_ID) { x.pid = null; x.out = false; }
+      }
+      saveTable(); renderTable(); toast('Seats cleared');
+    });
     $app.querySelectorAll('[data-room]').forEach((el) => el.addEventListener('click', () => {
       table.room = el.dataset.room || null;
       const rr = room();
