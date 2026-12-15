@@ -1,7 +1,7 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.4.2';
+  const APP_VERSION = '1.5.0';
   const ME_ID = 'me';
   const DELETED_ID = '__deleted'; // seat of a player who was deleted: the hand is kept, their stats are not
   const STAKES = {
@@ -1191,6 +1191,9 @@
     const recent = data.hands.slice(-30).reverse();
     $app.innerHTML = `
       <div class="pad">
+        <h3>Handheld remote</h3>
+        <button class="wide" data-do="remote">🎮 Set up remote buttons</button>
+        <p class="muted small">${esc(remoteSummary())}</p>
         <h3>Sessions</h3>
         ${pastSessions.length ? pastSessions.slice(-20).reverse().map((x) => `<div class="hrow"><span>${new Date(x.start).toLocaleDateString()} · ${esc(x.room || '')} · $${esc(x.stakes)} · ${hoursText(x.start, x.end)}</span>
           <span>${x.hands} hands · you <b class="${x.net > 0 ? 'pos' : x.net < 0 ? 'neg' : ''}">${signed(x.net)}</b>${x.unknown ? ` <small class="muted">(${x.unknown} missing cards)</small>` : ''}</span></div>`).join('') : '<p class="muted small">No finished sessions yet.</p>'}
@@ -1211,6 +1214,7 @@
         <p class="muted small">Big O Tracker ${APP_VERSION} · ${data.hands.length} hands · ${Object.keys(data.players).length} players · data is stored only on this phone</p>
       </div>`;
     $app.querySelector('[data-do=export]').addEventListener('click', exportAll);
+    $app.querySelector('[data-do=remote]').addEventListener('click', setupRemote);
     $app.querySelector('[data-do=csv]').addEventListener('click', exportCsv);
     const fi = $app.querySelector('#importfile');
     $app.querySelector('[data-do=import]').addEventListener('click', () => fi.click());
@@ -1352,6 +1356,124 @@
     invalidateStats();
     toast(`Added ${newHands.length} hands and ${newPlayers.length} players`);
     render();
+  }
+
+  // ---------- Handheld remote (Bluetooth controller or keyboard) ----------
+  // Works with a game controller in Android mode (read through the browser's gamepad support) and with
+  // remotes that act as a keyboard. Each button is taught once on the "Set up remote" screen.
+  const REMOTE_ACTIONS = [
+    ['fold', 'Fold'], ['call', 'Check / Call'], ['raise', 'Bet / Raise'], ['undo', 'Undo'],
+    ['next', 'Save hand & next / Deal / Start session'], ['board', 'Enter board cards'],
+    ['photo', 'Photo'], ['names', 'Names ⇄ seat numbers'],
+  ];
+  let remoteMap = DB.loadLocal('bigo.remote', {}); // input id -> action
+  let learning = null; // function called with the next input id while teaching buttons
+  let padPrev = {};
+  let padLoop = 0;
+
+  function onRemoteInput(id) {
+    if (learning) { learning(id); return; }
+    const action = remoteMap[id];
+    if (action) runRemote(action);
+  }
+
+  function runRemote(action) {
+    if ($modal.classList.contains('open')) {
+      // In a menu or card picker, only Undo does something: it closes the window.
+      if (action === 'undo') closeModal();
+      return;
+    }
+    if (action === 'names') { table.hideNames = !table.hideNames; saveTable(); render(); return; }
+    if (tab !== 'hand') { tab = 'hand'; render(); return; }
+    if (action === 'next') {
+      if (!current) { if (session) newHand(); else startSession(); return; }
+      if (current.phase === 'showdown') { saveHand(); return; }
+      toast('The hand is not over yet');
+      return;
+    }
+    if (!current) return;
+    if (action === 'undo') { if (current.actions.length) undo(); return; }
+    if (action === 'board') { editBoard(); return; }
+    if (action === 'photo') { photoMenu(); return; }
+    if (current.phase !== 'play') return;
+    const st = Engine.replay(current);
+    const b = Engine.buttonLabels(st);
+    if (!b) return;
+    if (action === 'fold') act(st.toAct, 'F');
+    else if (action === 'call') act(st.toAct, b.callAct);
+    else if (action === 'raise') { if (b.canRaise) act(st.toAct, b.raiseAct); else toast('Betting is capped'); }
+  }
+
+  // Keyboard-style remotes
+  document.addEventListener('keydown', (e) => {
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
+    if (e.repeat) return;
+    const id = 'key:' + (e.code || e.key);
+    if (learning || remoteMap[id]) { e.preventDefault(); onRemoteInput(id); }
+  });
+
+  // Game controllers: check the buttons many times a second while one is connected.
+  function pollPads() {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    let any = false;
+    for (const gp of pads) {
+      if (!gp) continue;
+      any = true;
+      gp.buttons.forEach((btn, i) => {
+        const id = `pad:b${i}`, down = btn.pressed || btn.value > 0.5;
+        if (down && !padPrev[id]) onRemoteInput(id);
+        padPrev[id] = down;
+      });
+      gp.axes.forEach((v, i) => {
+        // Many small controllers report the D-pad as two axes.
+        [['-', v < -0.6], ['+', v > 0.6]].forEach(([dir, down]) => {
+          const id = `pad:a${i}${dir}`;
+          if (down && !padPrev[id]) onRemoteInput(id);
+          padPrev[id] = down;
+        });
+      });
+    }
+    padLoop = any ? requestAnimationFrame(pollPads) : 0;
+  }
+  window.addEventListener('gamepadconnected', () => {
+    if (!padLoop) padLoop = requestAnimationFrame(pollPads);
+    toast('Controller connected');
+  });
+  window.addEventListener('gamepaddisconnected', () => toast('Controller disconnected'));
+
+  // Teach the buttons one action at a time.
+  function setupRemote() {
+    if (!padLoop) padLoop = requestAnimationFrame(pollPads);
+    const newMap = {};
+    let i = 0;
+    function step() {
+      if (i >= REMOTE_ACTIONS.length) {
+        learning = null;
+        remoteMap = newMap; DB.saveLocal('bigo.remote', remoteMap);
+        closeModal(); render(); toast('Remote ready');
+        return;
+      }
+      const [key, label] = REMOTE_ACTIONS[i];
+      $modal.innerHTML = `<div class="sheet"><div class="sheethead"><b>Set up remote</b><span>${i + 1}/${REMOTE_ACTIONS.length}</span></div>
+        <p>Press the button you want for:</p><h2 class="center">${esc(label)}</h2>
+        <p class="muted small">No response? Press any button on the remote once so the phone notices it, then press again. Make sure it's paired in Android mode (B + Start).</p>
+        <div class="sheetbtns"><button data-m="skip">Skip</button><button data-m="cancel">Cancel</button></div></div>`;
+      $modal.classList.add('open');
+      $modal.querySelector('[data-m=skip]').addEventListener('click', () => { i++; step(); });
+      $modal.querySelector('[data-m=cancel]').addEventListener('click', () => { learning = null; closeModal(); });
+      learning = (id) => {
+        if (newMap[id]) { toast('That button is already used for ' + REMOTE_ACTIONS.find((a) => a[0] === newMap[id])[1]); return; }
+        newMap[id] = key; if (navigator.vibrate) navigator.vibrate(20);
+        i++; step();
+      };
+    }
+    step();
+  }
+  function remoteSummary() {
+    const ids = Object.keys(remoteMap);
+    if (!ids.length) return 'No remote set up yet.';
+    return REMOTE_ACTIONS.filter(([k]) => ids.some((id) => remoteMap[id] === k)).map(([, l]) => l).join(' · ') + ' are set.';
   }
 
   // ---------- Offline support ----------
