@@ -1,7 +1,7 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.5.0';
+  const APP_VERSION = '1.6.0';
   const ME_ID = 'me';
   const DELETED_ID = '__deleted'; // seat of a player who was deleted: the hand is kept, their stats are not
   const STAKES = {
@@ -26,6 +26,7 @@
   let tab = 'hand';
   let statsCache = null;
   let playerView = null; // { id, pos }
+  let sessionView = null; // session id open on the More tab
 
   if (table.rakeFlop == null) { table.rakeFlop = 6; table.rakeRaised = 1; }
 
@@ -103,6 +104,7 @@
     if (!b) return;
     tab = b.dataset.tab;
     if (tab !== 'players') playerView = null;
+    sessionView = null;
     render();
   });
 
@@ -1186,8 +1188,70 @@
     }]));
   }
 
+  // ---------- Session browser ----------
+  // Newest first; the running session (if any) is on top.
+  function allSessions() {
+    const list = pastSessions.slice().reverse();
+    if (session) list.unshift(Object.assign({ running: true }, session));
+    return list;
+  }
+  function sessionRow(x) {
+    const sum = sessionSummary(x.id);
+    const end = x.running ? (sum.lastHand || Date.now()) : x.end;
+    return `<button class="hrow" data-sess="${x.id}"><span>${x.running ? '<b class="pos">Now</b> · ' : ''}${new Date(x.start).toLocaleDateString()} · ${esc(x.room || '')} · $${esc(x.stakes)} · ${hoursText(x.start, end)}</span>
+      <span>${sum.hands} hands · you <b class="${sum.net > 0 ? 'pos' : sum.net < 0 ? 'neg' : ''}">${signed(sum.net)}</b>${sum.unknown ? ` <small class="muted">(${sum.unknown} missing cards)</small>` : ''}</span></button>`;
+  }
+  function renderSessionPage() {
+    const x = allSessions().find((y) => y.id === sessionView);
+    if (!x) { sessionView = null; renderMore(); return; }
+    const sum = sessionSummary(x.id);
+    const hands = data.hands.filter((h) => h.sessionId === x.id);
+    const end = x.running ? (sum.lastHand || Date.now()) : x.end;
+    $app.innerHTML = `
+      <div class="pad">
+        <button data-do="backsess">‹ All sessions</button>
+        <h2>${esc(x.room || 'Session')} · $${esc(x.stakes)}${x.running ? ' · <span class="pos">running now</span>' : ''}</h2>
+        <p>${new Date(x.start).toLocaleString([], { weekday: 'short', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' })} · ${hoursText(x.start, end)}<br>
+        ${sum.hands} hands · you <b class="${sum.net > 0 ? 'pos' : sum.net < 0 ? 'neg' : ''}">${signed(sum.net)}</b>${sum.unknown ? ` <small class="muted">(not counting ${sum.unknown} hand${sum.unknown > 1 ? 's' : ''} missing showdown cards)</small>` : ''}</p>
+        ${tableStatsHtml(x.id) || ''}
+        <h3>Hands (newest first)</h3>
+        <p class="muted small">Tap a hand to see it, edit it or delete it.</p>
+        ${hands.map((h, i) => handLine(h, i + 1)).reverse().join('') || '<p class="muted">No hands in this session.</p>'}
+        <h3>Delete</h3>
+        <button class="wide danger" data-do="delsess">Delete this session and its ${hands.length} hand${hands.length === 1 ? '' : 's'}</button>
+        <p class="muted small">Removes the session, every hand in it and their photos from this phone for good. Player stats are recounted without them.</p>
+      </div>`;
+    $app.querySelector('[data-do=backsess]').addEventListener('click', () => { sessionView = null; render(); window.scrollTo(0, 0); });
+    $app.querySelectorAll('[data-hand]').forEach((el) => el.addEventListener('click', () => handDetail(el.dataset.hand)));
+    $app.querySelector('[data-do=delsess]').addEventListener('click', () => deleteSession(x));
+  }
+  async function deleteSession(x) {
+    if (current && current.editing && current.sessionId === x.id) { toast('Finish or cancel the hand you are editing first'); return; }
+    const hands = data.hands.filter((h) => h.sessionId === x.id);
+    if (!confirm(`Delete this session and all ${hands.length} of its hands for good?`)) return;
+    if (hands.length > 5 && !confirm(`Are you sure? ${hands.length} hands will be gone and cannot be brought back.`)) return;
+    try {
+      const photos = [];
+      hands.forEach((h) => (h.photos || []).forEach((ph) => photos.push(ph)));
+      if (x.running && current && !current.editing && current.sessionId === x.id) (current.photos || []).forEach((ph) => photos.push(ph));
+      if (photos.length) await DB.delMany('photos', photos);
+      if (hands.length) await DB.delMany('hands', hands.map((h) => h.id));
+    } catch (e) { toast('Could not delete: ' + e.message); return; }
+    const gone = new Set(hands.map((h) => h.id));
+    data.hands = data.hands.filter((h) => !gone.has(h.id));
+    pastSessions = pastSessions.filter((y) => y.id !== x.id);
+    if (x.running) {
+      session = null;
+      if (current && !current.editing && current.sessionId === x.id) { current = null; saveCurrent(); }
+    }
+    saveSession(); invalidateStats();
+    sessionView = null; render(); window.scrollTo(0, 0);
+    toast(`Session deleted (${hands.length} hand${hands.length === 1 ? '' : 's'})`);
+  }
+
   // ---------- More: export, backup, history ----------
   function renderMore() {
+    if (sessionView) { renderSessionPage(); return; }
     const recent = data.hands.slice(-30).reverse();
     $app.innerHTML = `
       <div class="pad">
@@ -1195,8 +1259,8 @@
         <button class="wide" data-do="remote">🎮 Set up remote buttons</button>
         <p class="muted small">${esc(remoteSummary())}</p>
         <h3>Sessions</h3>
-        ${pastSessions.length ? pastSessions.slice(-20).reverse().map((x) => `<div class="hrow"><span>${new Date(x.start).toLocaleDateString()} · ${esc(x.room || '')} · $${esc(x.stakes)} · ${hoursText(x.start, x.end)}</span>
-          <span>${x.hands} hands · you <b class="${x.net > 0 ? 'pos' : x.net < 0 ? 'neg' : ''}">${signed(x.net)}</b>${x.unknown ? ` <small class="muted">(${x.unknown} missing cards)</small>` : ''}</span></div>`).join('') : '<p class="muted small">No finished sessions yet.</p>'}
+        ${allSessions().length ? allSessions().slice(0, 30).map((x) => sessionRow(x)).join('') : '<p class="muted small">No sessions yet.</p>'}
+        <p class="muted small">Tap a session to see its hands, edit or delete them, or delete the whole session.</p>
         <h3>Send to your PC</h3>
         <button class="big wide" data-do="export">Export everything (backup + stats)</button>
         <p class="muted small">Makes one file with every hand, every player and the opponent averages for the simulator. Save it to Google Drive or email it to yourself, then copy it into the BigOSim\\tracker\\data folder.</p>
@@ -1220,6 +1284,7 @@
     $app.querySelector('[data-do=import]').addEventListener('click', () => fi.click());
     fi.addEventListener('change', () => { if (fi.files[0]) importFile(fi.files[0]); });
     $app.querySelectorAll('[data-hand]').forEach((el) => el.addEventListener('click', () => handDetail(el.dataset.hand)));
+    $app.querySelectorAll('[data-sess]').forEach((el) => el.addEventListener('click', () => { sessionView = el.dataset.sess; render(); window.scrollTo(0, 0); }));
     DB.photoIndex().then((idx) => {
       const el = document.getElementById('photoinfo');
       if (!el) return;
@@ -1249,12 +1314,21 @@
     render();
   }
 
-  function handLine(h) {
+  function heroNetText(h, st) {
+    const hs = Object.keys(h.players).find((k) => h.players[k] === ME_ID);
+    if (!hs) return '';
+    let n = null;
+    try { const r = HandEval.settle(h, st); if (r.status === 'complete') n = r.players[hs].net; } catch (e) { /* ignore */ }
+    if (n === null && st.players[hs].folded) n = -st.players[hs].invested;
+    if (n === null) return ' · you ?';
+    return ` · you <b class="${n > 0 ? 'pos' : n < 0 ? 'neg' : ''}">${signed(n)}</b>`;
+  }
+  function handLine(h, num) {
     const st = Engine.replay(h);
     const live = st.order.filter((s) => !st.players[s].folded);
     const d = new Date(h.date);
-    return `<button class="hrow" data-hand="${h.id}"><span>${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>
-      <span>${STREET_NAME[st.street]} · ${money(st.pot)} · ${st.result === 'showdown' ? live.length + ' at showdown' : 'won uncontested'}</span></button>`;
+    return `<button class="hrow" data-hand="${h.id}"><span>${num ? `<b>#${num}</b> · ` : ''}${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>
+      <span>${STREET_NAME[st.street]} · ${money(st.pot)} · ${st.result === 'showdown' ? live.length + ' at showdown' : 'won uncontested'}${heroNetText(h, st)}</span></button>`;
   }
 
   function handDetail(id) {
