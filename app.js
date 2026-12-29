@@ -1,7 +1,7 @@
 // Big O Tracker: screens and app logic.
 (function () {
   'use strict';
-  const APP_VERSION = '1.6.0';
+  const APP_VERSION = '1.7.0';
   const ME_ID = 'me';
   const DELETED_ID = '__deleted'; // seat of a player who was deleted: the hand is kept, their stats are not
   const STAKES = {
@@ -96,6 +96,7 @@
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     if (current) tab = 'hand';
     render();
+    checkShared();
   }
 
   // ---------- Navigation ----------
@@ -905,7 +906,8 @@
         <h3>Card room</h3>
         <div class="chips">${table.rooms.map((x) => `<button class="chip ${table.room === x.id ? 'on' : ''}" data-room="${x.id}">${esc(x.name)}</button>`).join('')}
           <button class="chip ${!table.room ? 'on' : ''}" data-room="">Other</button><button class="chip" data-do="addroom">+ Room</button></div>
-        <p class="muted small">${r ? `With 9 seated: ${esc(SITOUT[r.sitOut]).toLowerCase()} sits out each hand. <button class="link" data-do="roomrule">Change</button>` : 'Nobody sits out automatically.'}</p>
+        ${r && (r.address || r.mapUrl) ? `<p class="small roomloc">📍 ${esc(r.address || 'Location saved')}${r.mapUrl ? ` · <a href="${esc(r.mapUrl)}" target="_blank" rel="noopener">Open in Maps</a>` : ''}</p>` : ''}
+        <p class="muted small">${r ? `With 9 seated: ${esc(SITOUT[r.sitOut]).toLowerCase()} sits out each hand. <button class="link" data-do="roomrule">Room options</button>` : 'Nobody sits out automatically.'}</p>
         <h3>Stakes</h3>
         <div class="chips">${stakeBtns}</div>
         <p class="muted small">Blinds $${table.sb} / $${table.bb}, bets $${table.small} / $${table.big}. <button class="link" data-do="custom">Change</button></p>
@@ -953,14 +955,17 @@
       saveTable(); renderTable();
     }));
     $app.querySelector('[data-do=addroom]').addEventListener('click', () => {
-      const name = prompt('Card room name');
-      if (!name || !name.trim()) return;
-      const nr = { id: uid('r'), name: name.trim(), sitOut: 'none', rakeFlop: table.rakeFlop, rakeRaised: table.rakeRaised };
-      table.rooms.push(nr); table.room = nr.id; saveTable(); renderTable();
-      pickSitOutRule(nr);
+      menu('Add a card room', [
+        ['📍 Find it on Google Maps', () => mapsHelp(null)],
+        ['Type the name', () => {
+          const name = prompt('Card room name');
+          if (!name || !name.trim()) return;
+          addRoom({ name: name.trim() });
+        }],
+      ]);
     });
     const rrb = $app.querySelector('[data-do=roomrule]');
-    if (rrb) rrb.addEventListener('click', () => pickSitOutRule(room()));
+    if (rrb) rrb.addEventListener('click', () => roomOptions(room()));
     $app.querySelector('[data-do=rake]').addEventListener('click', () => {
       const v = prompt('Rake in dollars: when a flop is dealt, and when a preflop raise wins with no flop', `${table.rakeFlop} ${table.rakeRaised}`);
       if (!v) return;
@@ -972,6 +977,115 @@
       saveTable(); renderTable();
     });
     $app.querySelector('[data-do=tohand]').addEventListener('click', () => { tab = 'hand'; render(); });
+  }
+
+  // ---------- Card room locations from Google Maps ----------
+  // The Google Maps app's Share button sends the place to the tracker (share target in the
+  // manifest), usually as the name, the address and a maps.app.goo.gl link. No API key needed.
+  function addRoom(place) {
+    const nr = { id: uid('r'), name: place.name, sitOut: 'none', rakeFlop: table.rakeFlop, rakeRaised: table.rakeRaised };
+    if (place.address) nr.address = place.address;
+    if (place.mapUrl) nr.mapUrl = place.mapUrl;
+    table.rooms.push(nr); table.room = nr.id; saveTable();
+    tab = 'table'; render();
+    pickSitOutRule(nr);
+  }
+  function parsePlace(title, text, url) {
+    const urlRe = /https?:\/\/\S+/g;
+    const all = [title, text, url].filter(Boolean).join('\n');
+    const links = all.match(urlRe) || [];
+    const mapUrl = links.find((u) => /google\.[^/]+\/maps|maps\.app\.goo\.gl|goo\.gl\/maps|maps\.google\./.test(u)) || links[0] || '';
+    const lines = [title, text].filter(Boolean).join('\n').replace(urlRe, '').split(/\n+/)
+      .map((x) => x.trim().replace(/^["“]|["”]$/g, '')).filter(Boolean);
+    const uniq = lines.filter((x, i) => lines.indexOf(x) === i);
+    let name = uniq[0] || '';
+    let address = uniq.slice(1).join(', ');
+    // Some shares put "Name, street, city" on one line.
+    if (!address && /\d/.test(name) && name.includes(',')) { const i = name.indexOf(','); address = name.slice(i + 1).trim(); name = name.slice(0, i).trim(); }
+    if (!name && mapUrl) { const m = mapUrl.match(/\/place\/([^/@]+)/); if (m) name = decodeURIComponent(m[1].replace(/\+/g, ' ')); }
+    return { name, address, mapUrl };
+  }
+  // Shown when a place arrives from Google Maps (or is pasted in).
+  function placeSheet(place) {
+    const opts = table.rooms.map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('');
+    $modal.innerHTML = `<div class="sheet tall"><div class="sheethead"><b>📍 Place from Google Maps</b></div>
+      <label class="small">Name<input id="plname" value="${esc(place.name)}" placeholder="Card room name"></label>
+      <label class="small">Address<input id="pladdr" value="${esc(place.address)}" placeholder="(none shared)"></label>
+      <p class="muted small">${place.mapUrl ? 'Map link saved with it, so you can open it in Maps later.' : 'No map link was shared.'}</p>
+      <button class="big wide go" data-m="new">Add as a new card room</button>
+      ${table.rooms.length ? `<p class="small">Or save this location on a room you already have:</p>
+      <select id="plroom">${opts}</select><button class="wide" data-m="set">Save location on that room</button>` : ''}
+      <div class="sheetbtns"><button data-m="close">Cancel</button></div></div>`;
+    $modal.classList.add('open');
+    if (table.room) { const sel = $modal.querySelector('#plroom'); if (sel) sel.value = table.room; }
+    const read = () => ({ name: $modal.querySelector('#plname').value.trim(), address: $modal.querySelector('#pladdr').value.trim(), mapUrl: place.mapUrl });
+    $modal.querySelector('[data-m=close]').addEventListener('click', closeModal);
+    $modal.querySelector('[data-m=new]').addEventListener('click', () => {
+      const pl = read();
+      if (!pl.name) { toast('Type a name for the room'); return; }
+      closeModal(); addRoom(pl); toast(`${pl.name} added`);
+    });
+    const sb = $modal.querySelector('[data-m=set]');
+    if (sb) sb.addEventListener('click', () => {
+      const pl = read();
+      const r = table.rooms.find((x) => x.id === $modal.querySelector('#plroom').value);
+      if (!r) return;
+      r.address = pl.address; r.mapUrl = pl.mapUrl;
+      table.room = r.id; saveTable(); closeModal();
+      tab = 'table'; render(); toast(`Location saved on ${r.name}`);
+    });
+  }
+  // How to send a place from Google Maps, plus a paste box as a backup.
+  function mapsHelp(r) {
+    $modal.innerHTML = `<div class="sheet tall"><div class="sheethead"><b>📍 Find it on Google Maps</b></div>
+      <ol class="small steps">
+        <li>Tap <b>Open Google Maps</b> below and search for the card room.</li>
+        <li>Tap the place, then tap <b>Share</b>.</li>
+        <li>Pick <b>Big O</b> from the share list. The tracker opens with the name and address filled in.</li>
+      </ol>
+      <a class="big wide btnlink" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(r ? r.name : 'card room casino')}" target="_blank" rel="noopener">Open Google Maps</a>
+      <p class="small">If Big O isn't in the share list, tap <b>Copy link</b> (or Copy) in Maps instead, then paste it here:</p>
+      <textarea id="plpaste" rows="3" placeholder="Paste what Google Maps copied"></textarea>
+      <div class="sheetbtns"><button data-m="close">Cancel</button><button class="go" data-m="use">Use pasted place</button></div></div>`;
+    $modal.classList.add('open');
+    $modal.querySelector('[data-m=close]').addEventListener('click', closeModal);
+    $modal.querySelector('[data-m=use]').addEventListener('click', () => {
+      const t = $modal.querySelector('#plpaste').value.trim();
+      if (!t) { toast('Paste the place first'); return; }
+      const pl = parsePlace('', t, '');
+      if (r && !pl.name) pl.name = r.name;
+      placeSheet(pl);
+    });
+  }
+  function roomOptions(r) {
+    if (!r) return;
+    const opts = [
+      ['Who sits out with 9 seated', () => pickSitOutRule(r)],
+      [r.mapUrl || r.address ? '📍 Change location (Google Maps)' : '📍 Set location (Google Maps)', () => mapsHelp(r)],
+    ];
+    if (r.mapUrl) opts.push(['Open in Google Maps', () => window.open(r.mapUrl, '_blank', 'noopener')]);
+    if (r.mapUrl || r.address) opts.push(['Remove location', () => { delete r.mapUrl; delete r.address; saveTable(); renderTable(); }]);
+    opts.push(['Rename room', () => {
+      const v = prompt('Card room name', r.name);
+      if (!v || !v.trim()) return;
+      r.name = v.trim(); saveTable(); renderTable();
+    }]);
+    opts.push(['Delete room', () => {
+      if (!confirm(`Delete the card room "${r.name}"? Saved hands and sessions keep its name.`)) return;
+      table.rooms = table.rooms.filter((x) => x.id !== r.id);
+      if (table.room === r.id) table.room = null;
+      saveTable(); renderTable();
+    }]);
+    menu(esc(r.name), opts);
+  }
+  // A place shared into the app arrives as index.html?title=…&text=…&url=…
+  function checkShared() {
+    const q = new URLSearchParams(location.search);
+    if (!['title', 'text', 'url'].some((k) => q.has(k))) return;
+    history.replaceState(null, '', location.pathname);
+    const pl = parsePlace(q.get('title') || '', q.get('text') || '', q.get('url') || '');
+    if (!pl.name && !pl.mapUrl && !pl.address) { toast('Nothing usable was shared'); return; }
+    placeSheet(pl);
   }
 
   function pickSitOutRule(r) {
